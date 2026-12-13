@@ -1,0 +1,119 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { RequestStore } from '../service/request-store.mjs';
+import { createRequestServers } from '../service/http.mjs';
+import { validateRequest } from '../.test-build/request-policy.js';
+
+const realm={id:'arcane',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java']};
+const input={realmId:'arcane',edition:'Java',username:'Player_1',reason:'<script>test</script>'};
+const siteOrigin='https://site.example.test';
+const adminOrigin='https://admin.example.test';
+const ownerLogin='owner@example.test';
+async function setup(t) {
+  let clock=100000000, policy=[realm];
+  const validate=x=>validateRequest(x,policy);
+  const store=new RequestStore(':memory:',validate,()=>clock);
+  const emails=[],members=new Set(),calls=[];
+  let failMail=false,failAdd=false,blockAdd=null;
+  const {publicServer,privateServer}=createRequestServers({
+    store,validate,siteOrigin,adminOrigin,ownerLogin,ownerRecipient:'owner@example.test',now:()=>clock,
+    mail:{send:async m=>{emails.push(m);if(failMail)throw Error('mail');return true;}},
+    membership:{
+      hasMember:async r=>members.has(r.username),
+      addMember:async r=>{calls.push(r);if(blockAdd)await blockAdd;if(failAdd)throw Error('transport');members.add(r.username);},
+    },
+  });
+  for(const s of [publicServer,privateServer]){s.listen(0,'127.0.0.1');await once(s,'listening');}
+  t.after(async()=>{for(const s of [publicServer,privateServer])await new Promise(resolve=>s.close(resolve));store.close();});
+  const pub='http://127.0.0.1:'+publicServer.address().port;
+  const priv='http://127.0.0.1:'+privateServer.address().port;
+  const send=(data=input,origin=siteOrigin)=>fetch(pub+'/requests',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)});
+  const get=(path,login=ownerLogin)=>fetch(priv+path,{headers:{'tailscale-user-login':login}});
+  const post=(path,csrf,origin=adminOrigin,login=ownerLogin)=>fetch(priv+path,{method:'POST',headers:{origin,'tailscale-user-login':login,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf})});
+  const id=()=>store.listReviewable()[0].id;
+  const csrf=async(path,action)=>{const html=await (await get(path)).text();const match=html.match(new RegExp('action="'+path+'/'+action+'"><input type="hidden" name="csrf" value="([^"]+)"'));assert.ok(match);return match[1];};
+  return {pub,priv,store,send,get,post,id,csrf,emails,members,calls,advance:ms=>clock+=ms,disable:()=>policy=[{...realm,acceptWhitelistRequests:false}],failMail:()=>failMail=true,failAdd:()=>failAdd=true,block:p=>blockAdd=p};
+}
+
+test('public intake, fixed email, separate private review, and deliberate approval',async t=>{
+  const x=await setup(t);
+  assert.equal((await x.send({...input,edition:'Bedrock'})).status,400);
+  assert.equal((await x.send({...input,username:'Name;op'})).status,400);
+  assert.equal((await x.send(input,'https://evil.example.test')).status,403);
+  const created=await x.send();
+  assert.equal(created.status,202);
+  assert.equal(created.headers.get('access-control-allow-origin'),siteOrigin);
+  assert.deepEqual(await created.json(),{status:'received'});
+  assert.equal((await x.send({...input,username:'player_1'})).status,202);
+  assert.equal(x.emails.length,1);
+  assert.equal(x.emails[0].to,ownerLogin);
+  const path='/requests/'+x.id();
+  assert.ok(x.emails[0].text.includes(adminOrigin+path));
+  assert.equal((await fetch(x.pub+path,{headers:{'tailscale-user-login':ownerLogin}})).status,404);
+  assert.equal((await x.get(path,'not-owner')).status,403);
+  const review=await (await x.get(path)).text();
+  assert.ok(review.includes('&lt;script&gt;test&lt;/script&gt;'));
+  assert.equal((await x.get(path+'/approve')).status,405);
+  assert.equal(x.calls.length,0);
+  const token=await x.csrf(path,'approve');
+  assert.equal((await x.post(path+'/approve',token,'https://evil.example.test')).status,403);
+  assert.equal((await x.post(path+'/approve',token,adminOrigin,'not-owner')).status,403);
+  assert.equal((await x.post(path+'/reject',token)).status,403);
+  assert.equal((await x.post(path+'/approve','invalid')).status,403);
+  assert.equal((await x.post(path+'/approve',token)).status,200);
+  assert.equal(x.store.get(path.split('/')[2]).state,'applied');
+  assert.equal(x.calls.length,1);
+  assert.equal((await x.post(path+'/approve',token)).status,409);
+  assert.equal(x.calls.length,1);
+});
+
+test('mail failure remains reviewable; reject and expired confirmations do not mutate',async t=>{
+  const x=await setup(t);
+  x.failMail();
+  assert.equal((await x.send()).status,202);
+  const id=x.id(),path='/requests/'+id;
+  assert.equal(x.store.get(id).notification,'failed');
+  assert.ok((await (await x.get('/')).text()).includes('email failed'));
+  const expired=await x.csrf(path,'approve');
+  x.advance(600001);
+  assert.equal((await x.post(path+'/approve',expired)).status,403);
+  assert.equal((await x.post(path+'/reject',await x.csrf(path,'reject'))).status,200);
+  assert.equal(x.store.get(id).state,'rejected');
+  assert.equal(x.calls.length,0);
+});
+
+test('concurrent approvals claim once; ambiguous mutation reconciles read-only',async t=>{
+  const x=await setup(t);
+  await x.send();
+  const id=x.id(),path='/requests/'+id,token=await x.csrf(path,'approve');
+  let release;
+  x.block(new Promise(resolve=>release=resolve));
+  x.failAdd();
+  const first=x.post(path+'/approve',token);
+  try {
+    for(let i=0;i<100&&x.calls.length===0;i++)await new Promise(resolve=>setTimeout(resolve,5));
+    assert.equal(x.calls.length,1);
+    assert.equal((await x.post(path+'/approve',token)).status,409);
+  } finally {release();}
+  assert.equal((await first).status,200);
+  assert.equal(x.store.get(id).state,'uncertain');
+  const readToken=await x.csrf(path,'reconcile');
+  assert.equal((await x.post(path+'/reconcile',readToken)).status,200);
+  assert.equal(x.store.get(id).state,'uncertain');
+  x.members.add(input.username);
+  assert.equal((await x.post(path+'/reconcile',await x.csrf(path,'reconcile'))).status,200);
+  assert.equal(x.store.get(id).state,'applied');
+  assert.equal(x.calls.length,1);
+});
+
+test('policy disabled after submission blocks approval; public routes reject other methods',async t=>{
+  const x=await setup(t);
+  assert.equal((await fetch(x.pub+'/requests',{headers:{origin:siteOrigin}})).status,405);
+  await x.send();
+  const id=x.id(),path='/requests/'+id,token=await x.csrf(path,'approve');
+  x.disable();
+  assert.equal((await x.post(path+'/approve',token)).status,409);
+  assert.equal(x.store.get(id).state,'pending');
+  assert.equal(x.calls.length,0);
+});

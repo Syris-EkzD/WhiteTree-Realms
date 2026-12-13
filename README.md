@@ -1,6 +1,6 @@
 # WhiteTree Realms
 
-A friends-only Minecraft community directory for PookieBear World and Arcane Homestead Lite. The approved M0 design is a public static site at `realms.ekzd.me` on GitHub Pages, built with Vite, TypeScript, vanilla CSS and a central public registry. Gameplay requires server-side whitelisting. The site uses the existing Discord community and needs no backend, database, custom bot, public AMP access or new expenditure.
+A friends-only Minecraft community directory for PookieBear World and Arcane Homestead Lite. The approved M0 design is a public static site at `realms.ekzd.me` on GitHub Pages, built with Vite, TypeScript, vanilla CSS and a central public registry. Gameplay requires server-side whitelisting. The original directory needs no backend. The owner-approved M4 extension introduces an optional self-hosted request service while preserving static hosting and private AMP access.
 
 M1 source is integrated. Publication and live integrations require separate approval.
 
@@ -40,7 +40,9 @@ The realm registry has an additional `acceptWhitelistRequests` flag. The request
 
 `src/request-policy.ts` defines the shared validation boundary. `service/request-store.mjs` is an internal SQLite persistence component with duplicate suppression, bounded global intake (10 per 10 minutes, 50 per day), 24-hour pending expiry, notification outcome recording and atomic claims. Preserve exact Java username spelling; case-fold only for duplicate detection. Interrupted applying requests become uncertain and must be reconciled; do not replay automatically.
 
-This is not an HTTP service or authentication system. Before activation, implement separated public/private listeners, authenticated explicit decisions, CSRF/replay protection, qualified mail/AMP adapters, confirmed membership and appropriate filesystem permissions, independent review and live acceptance under [Issue #4](https://github.com/Syris-EkzD/WhiteTree-Realms/issues/4). No private endpoints or credentials belong in the frontend or repository.
+The source now contains two distinct dependency-injected Node HTTP server factories, a private review page (including pending requests whose mail failed), HMAC-bound expiring POST confirmations, and a workflow that claims once, verifies actual membership through an injected adapter and reconciles uncertain operations without replaying mutations. No production entrypoint or public API origin is configured. Initial notification failure is retained for private manual review; no automatic email retry. Global intake limits are persistent; source-IP attribution and per-client abuse limits require qualification of the actual Funnel proxy boundary. Do not trust client-supplied forwarded headers.
+
+Before activation, qualify the actual mail/AMP adapters, identity stripping and ACLs on the trusted Serve proxy, separate loopback listeners, verified client abuse controls, confirmed membership, private database directory permissions and restart recovery, independent review and live acceptance under [Issue #4](https://github.com/Syris-EkzD/WhiteTree-Realms/issues/4). No private endpoints or credentials belong in the frontend or repository.
 
 ## Deployment (not authorized/executed in this package)
 

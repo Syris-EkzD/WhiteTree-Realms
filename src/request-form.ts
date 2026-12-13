@@ -1,5 +1,5 @@
 import type { Realm } from './registry.js';
-import { eligibleEditions, eligibleRealms, requestEditions, type Edition } from './request-policy.js';
+import { eligibleEditions, eligibleRealms, requestEditions, validateRequest, type Edition } from './request-policy.js';
 
 function option(value: string, label: string): HTMLOptionElement {
   const node = document.createElement('option');
@@ -8,19 +8,27 @@ function option(value: string, label: string): HTMLOptionElement {
   return node;
 }
 
-// Form preparation only: no public request transport exists at this milestone.
-export function renderRequestForm(host: HTMLElement, entries: readonly Realm[], supported: readonly Edition[] = requestEditions) {
+// A deployment must explicitly configure the qualified HTTPS submission origin.
+export function renderRequestForm(host: HTMLElement, entries: readonly Realm[], supported: readonly Edition[] = requestEditions, apiOrigin: string | null = null) {
   host.replaceChildren();
+  let endpoint: string | null = null;
+  if (apiOrigin) {
+    try {
+      const url = new URL(apiOrigin);
+      if (url.protocol === 'https:' && url.origin === apiOrigin) endpoint = url.origin + '/requests';
+    } catch { /* Unavailable until valid deployment configuration. */ }
+  }
   const worlds = eligibleRealms(entries, supported);
   const note = document.createElement('p');
   note.textContent = worlds.length
-    ? 'Online access requests are not available yet. Contact the administrator to join.'
+    ? endpoint ? 'Request access from the administrator.' : 'Online access requests are not available yet. Contact the administrator to join.'
     : 'No worlds are currently accepting access requests.';
   host.append(note);
   if (!worlds.length) return;
 
   const form = document.createElement('form');
-  form.addEventListener('submit', (event) => event.preventDefault());
+  let currentEdition: Edition | null = null;
+  let sending = false;
   const world = document.createElement('select');
   world.id = 'request-world';
   world.append(...worlds.map((realm) => option(realm.id, realm.name)));
@@ -34,20 +42,22 @@ export function renderRequestForm(host: HTMLElement, entries: readonly Realm[], 
   username.id = 'request-username';
   username.autocomplete = 'off';
   username.required = true;
-  username.disabled = true;
+  username.disabled = !endpoint;
   const reasonLabel = document.createElement('label');
   reasonLabel.htmlFor = 'request-reason';
   reasonLabel.textContent = 'Reason for joining (optional)';
   const reason = document.createElement('textarea');
   reason.id = 'request-reason';
   reason.maxLength = 240;
-  reason.disabled = true;
+  reason.disabled = !endpoint;
   const submit = document.createElement('button');
   submit.type = 'submit';
-  submit.disabled = true;
-  submit.textContent = 'Requests unavailable';
+  submit.disabled = !endpoint;
+  submit.textContent = endpoint ? 'Request access' : 'Requests unavailable';
+  note.setAttribute('role', 'status');
 
   function setEdition(edition: Edition) {
+    currentEdition = edition;
     username.value = '';
     usernameLabel.textContent = edition === 'Java' ? 'Minecraft username' : 'Xbox gamertag';
     if (edition === 'Java') username.maxLength = 16;
@@ -82,6 +92,33 @@ export function renderRequestForm(host: HTMLElement, entries: readonly Realm[], 
     setEdition(first);
   }
 
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!endpoint || !currentEdition || sending) return;
+    let request;
+    try {
+      request = validateRequest({realmId:world.value,edition:currentEdition,username:username.value,reason:reason.value},entries);
+    } catch { note.textContent = 'Check your username and request details.'; return; }
+    sending = true;
+    const controls = Array.from(form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('input,select,textarea,button'));
+    for (const control of controls) control.disabled = true;
+    note.textContent = 'Submitting…';
+    try {
+      const response = await fetch(endpoint, {
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),
+        credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(12000),
+      });
+      if (response.status === 202 && (await response.json()).status === 'received') {
+        note.textContent = 'Request received or already recorded. Await administrator review; access is not yet granted.';
+        username.value = ''; reason.value = '';
+      } else if (response.status === 429) note.textContent = 'Too many requests. Try again later.';
+      else note.textContent = 'Request could not be confirmed. Contact the administrator.';
+    } catch { note.textContent = 'Request could not be confirmed. The service may be unavailable.'; }
+    finally {
+      sending = false;
+      for (const control of controls) control.disabled = false;
+    }
+  });
   world.addEventListener('change', changeWorld);
   form.append(worldLabel, world, editions, usernameLabel, username, reasonLabel, reason, submit);
   host.append(form);

@@ -109,5 +109,13 @@ export class RequestStore {
     return this.db.prepare("UPDATE requests SET state = 'uncertain' WHERE state = 'applying'").run().changes;
   }
 
+  listReviewable() {
+    return this.db.prepare("SELECT * FROM requests WHERE state IN ('pending','uncertain') ORDER BY created_at DESC LIMIT 100").all();
+  }
+
+  confirmUncertain(id) {
+    return this.db.prepare("UPDATE requests SET state = 'applied' WHERE id = ? AND state = 'uncertain'").run(id).changes === 1;
+  }
+
   close() { this.db.close(); }
 }
