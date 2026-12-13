@@ -108,6 +108,7 @@ test('concurrent approvals claim once; ambiguous mutation reconciles read-only',
   x.members.add(input.username);
   assert.equal((await x.post(path+'/reconcile',await x.csrf(path,'reconcile'))).status,200);
   assert.equal(x.store.get(id).state,'applied');
+  assert.ok(Number.isSafeInteger(x.store.get(id).finished_at));
   assert.equal(x.calls.length,1);
 });
 

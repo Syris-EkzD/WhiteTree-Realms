@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 
 const TEN_MINUTES = 600_000;
 const DAY = 86_400_000;
+const TERMINAL_RETENTION = 30 * DAY;
+const TERMINAL_STATES = "'rejected','applied','failed','expired'";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // Internal persistence boundary only. No listener, mail transport, AMP client or credentials.
@@ -12,23 +14,62 @@ export class RequestStore {
     this.db = new DatabaseSync(path);
     this.validate = validate;
     this.now = now;
-    this.db.exec([
-      'PRAGMA busy_timeout = 5000;',
-      'CREATE TABLE IF NOT EXISTS requests (',
-      'id TEXT PRIMARY KEY,',
-      'realm_id TEXT NOT NULL,',
-      'edition TEXT NOT NULL,',
-      'username TEXT NOT NULL,',
-      'username_key TEXT NOT NULL,',
-      'reason TEXT NOT NULL,',
-      'created_at INTEGER NOT NULL,',
-      'expires_at INTEGER NOT NULL,',
-      "state TEXT NOT NULL CHECK (state IN ('pending','rejected','applying','applied','failed','uncertain','expired')),",
-      "notification TEXT NOT NULL CHECK (notification IN ('pending','sent','failed'))",
-      ');',
-      'CREATE INDEX IF NOT EXISTS request_identity ON requests(realm_id, edition, username_key);',
-      'CREATE INDEX IF NOT EXISTS request_created ON requests(created_at);',
-    ].join('\n'));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec([
+        'PRAGMA busy_timeout = 5000;',
+        'CREATE TABLE IF NOT EXISTS requests (',
+        'id TEXT PRIMARY KEY,',
+        'realm_id TEXT NOT NULL,',
+        'edition TEXT NOT NULL,',
+        'username TEXT NOT NULL,',
+        'username_key TEXT NOT NULL,',
+        'reason TEXT NOT NULL,',
+        'created_at INTEGER NOT NULL,',
+        'expires_at INTEGER NOT NULL,',
+        'finished_at INTEGER,',
+        "state TEXT NOT NULL CHECK (state IN ('pending','rejected','applying','applied','failed','uncertain','expired')),",
+        "notification TEXT NOT NULL CHECK (notification IN ('pending','sent','failed'))",
+        ');',
+        'CREATE INDEX IF NOT EXISTS request_identity ON requests(realm_id, edition, username_key);',
+        'CREATE INDEX IF NOT EXISTS request_created ON requests(created_at);',
+      ].join('\n'));
+      const columns = this.db.prepare('PRAGMA table_info(requests)').all();
+      if (!columns.some(column => column.name === 'finished_at'))
+        this.db.exec('ALTER TABLE requests ADD COLUMN finished_at INTEGER');
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS request_retention ON requests(finished_at) " +
+        "WHERE finished_at IS NOT NULL AND state IN (" + TERMINAL_STATES + ")"
+      );
+      // Legacy rows have no transition timestamp. Give them a conservative
+      // 30-day grace period from migration rather than deleting history early.
+      this.db.prepare(
+        "UPDATE requests SET finished_at = ? WHERE finished_at IS NULL AND state IN (" + TERMINAL_STATES + ")"
+      ).run(this.now());
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      this.db.close();
+      throw error;
+    }
+
+    try {
+      this.maintain();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+    this.maintenanceTimer = setInterval(() => {
+      try {
+        this.maintain();
+      } catch {
+        process.emitWarning(
+          'Whitelist request retention maintenance failed; it will retry on the next daily run.',
+          {code:'WTR_REQUEST_RETENTION'},
+        );
+      }
+    }, DAY);
+    this.maintenanceTimer.unref();
   }
 
   transaction(work) {
@@ -48,7 +89,23 @@ export class RequestStore {
   }
 
   expire(now) {
-    this.db.prepare("UPDATE requests SET state = 'expired' WHERE state = 'pending' AND expires_at <= ?").run(now);
+    return this.db.prepare(
+      "UPDATE requests SET state = 'expired', finished_at = ? WHERE state = 'pending' AND expires_at <= ?"
+    ).run(now,now).changes;
+  }
+
+  pruneTerminal(now = this.now()) {
+    return this.db.prepare(
+      "DELETE FROM requests WHERE state IN (" + TERMINAL_STATES + ") AND finished_at IS NOT NULL AND finished_at <= ?"
+    ).run(now - TERMINAL_RETENTION).changes;
+  }
+
+  maintain(now = this.now()) {
+    return this.transaction(() => {
+      const expired = this.expire(now);
+      const deleted = this.pruneTerminal(now);
+      return {expired,deleted};
+    });
   }
 
   submit(input) {
@@ -56,6 +113,7 @@ export class RequestStore {
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
+      this.pruneTerminal(now);
       const usernameKey = request.username.toLowerCase();
       const duplicate = this.db.prepare(
         "SELECT id FROM requests WHERE realm_id = ? AND edition = ? AND username_key = ? " +
@@ -84,28 +142,40 @@ export class RequestStore {
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
+      this.pruneTerminal(now);
       const row = this.get(id);
       if (!row || row.state !== 'pending') return null;
       const request = this.validate({realmId:row.realm_id, edition:row.edition, username:row.username, reason:row.reason});
-      const changed = this.db.prepare("UPDATE requests SET state = 'applying' WHERE id = ? AND state = 'pending'").run(id).changes;
+      const changed = this.db.prepare(
+        "UPDATE requests SET state = 'applying', finished_at = NULL WHERE id = ? AND state = 'pending'"
+      ).run(id).changes;
       return changed === 1 ? request : null;
     });
   }
 
   reject(id) {
     return this.transaction(() => {
-      this.expire(this.now());
-      return this.db.prepare("UPDATE requests SET state = 'rejected' WHERE id = ? AND state = 'pending'").run(id).changes === 1;
+      const now = this.now();
+      this.expire(now);
+      this.pruneTerminal(now);
+      return this.db.prepare(
+        "UPDATE requests SET state = 'rejected', finished_at = ? WHERE id = ? AND state = 'pending'"
+      ).run(now,id).changes === 1;
     });
   }
 
   finish(id, state) {
     if (!['applied','failed','uncertain'].includes(state)) throw new Error('Invalid execution outcome.');
-    return this.db.prepare("UPDATE requests SET state = ? WHERE id = ? AND state = 'applying'").run(state,id).changes === 1;
+    const finishedAt = state === 'uncertain' ? null : this.now();
+    return this.db.prepare(
+      "UPDATE requests SET state = ?, finished_at = ? WHERE id = ? AND state = 'applying'"
+    ).run(state,finishedAt,id).changes === 1;
   }
 
   recoverInterrupted() {
-    return this.db.prepare("UPDATE requests SET state = 'uncertain' WHERE state = 'applying'").run().changes;
+    return this.db.prepare(
+      "UPDATE requests SET state = 'uncertain', finished_at = NULL WHERE state = 'applying'"
+    ).run().changes;
   }
 
   listReviewable({before = null, limit = 100} = {}) {
@@ -114,6 +184,7 @@ export class RequestStore {
     if (before && (!Number.isSafeInteger(before.createdAt) ||
         typeof before.id !== 'string' || !UUID.test(before.id)))
       throw new Error('Invalid review cursor.');
+    this.maintain();
     const cursorClause = before
       ? ' AND (created_at < ? OR (created_at = ? AND id < ?))'
       : '';
@@ -134,8 +205,13 @@ export class RequestStore {
   }
 
   confirmUncertain(id) {
-    return this.db.prepare("UPDATE requests SET state = 'applied' WHERE id = ? AND state = 'uncertain'").run(id).changes === 1;
+    return this.db.prepare(
+      "UPDATE requests SET state = 'applied', finished_at = ? WHERE id = ? AND state = 'uncertain'"
+    ).run(this.now(),id).changes === 1;
   }
 
-  close() { this.db.close(); }
+  close() {
+    clearInterval(this.maintenanceTimer);
+    this.db.close();
+  }
 }

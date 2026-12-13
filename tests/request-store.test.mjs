@@ -4,11 +4,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { RequestStore } from '../service/request-store.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
 
 const realm = {id:'synthetic',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java']};
 const payload = {realmId:realm.id,edition:'Java',username:'Example_1',reason:'Friend'};
+const DAY = 86_400_000;
+const RETENTION = 30 * DAY;
 function setup(t) {
   const dir = mkdtempSync(join(tmpdir(),'realms-requests-'));
   const path = join(dir,'requests.sqlite');
@@ -18,7 +21,7 @@ function setup(t) {
   const clock = ()=>now;
   const store = new RequestStore(path,validate,clock);
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
-  return {store,path,validate,clock,advance:ms=>{now+=ms;},disable:()=>{policy=[{...realm,acceptWhitelistRequests:false}];}};
+  return {store,path,validate,clock,now:()=>now,advance:ms=>{now+=ms;},disable:()=>{policy=[{...realm,acceptWhitelistRequests:false}];}};
 }
 
 test('durable requests, notification failure and duplicate suppression', t=>{
@@ -114,4 +117,109 @@ test('review queue paginates all unresolved records and filters expired pending 
   assert.equal(new Set([...page1.items,...page2.items].map(row=>row.id)).size,101);
   assert.ok(![...page1.items,...page2.items].some(row=>row.id===expiredPending));
   assert.throws(()=>store.listReviewable({before:{createdAt:1,id:'invalid'}}));
+});
+
+
+test('terminal retention starts at final transition, not request creation',t=>{
+  const {store,advance,now}=setup(t);
+  const id=store.submit({...payload,username:'Retention_1'}).id;
+  assert.deepEqual(store.claim(id),{...payload,username:'Retention_1'});
+  advance(20*DAY);
+  assert.equal(store.finish(id,'applied'),true);
+  const finishedAt=now();
+  assert.equal(store.get(id).finished_at,finishedAt);
+  advance(RETENTION-1);
+  assert.equal(store.maintain().deleted,0);
+  assert.ok(store.get(id));
+  advance(1);
+  assert.equal(store.maintain().deleted,1);
+  assert.equal(store.get(id),undefined);
+});
+
+test('rejected, failed and expired records are purged while unresolved work is retained',t=>{
+  const {store,advance,now}=setup(t);
+  const rejected=store.submit({...payload,username:'Reject_1'}).id;
+  assert.equal(store.reject(rejected),true);
+  assert.equal(store.get(rejected).finished_at,now());
+
+  const failed=store.submit({...payload,username:'Failed_1'}).id;
+  assert.deepEqual(store.claim(failed),{...payload,username:'Failed_1'});
+  advance(2*DAY);
+  assert.equal(store.finish(failed,'failed'),true);
+  assert.equal(store.get(failed).finished_at,now());
+
+  const expired=store.submit({...payload,username:'Expired_1'}).id;
+  advance(DAY+1);
+  store.maintain();
+  const expiredAt=now();
+  assert.equal(store.get(expired).state,'expired');
+  assert.equal(store.get(expired).finished_at,expiredAt);
+
+  const uncertain=store.submit({...payload,username:'Uncertain_1'}).id;
+  assert.deepEqual(store.claim(uncertain),{...payload,username:'Uncertain_1'});
+  assert.equal(store.recoverInterrupted(),1);
+  assert.equal(store.get(uncertain).finished_at,null);
+
+  const applying=store.submit({...payload,username:'Applying_1'}).id;
+  assert.deepEqual(store.claim(applying),{...payload,username:'Applying_1'});
+
+  advance(RETENTION-1);
+  assert.equal(store.maintain().deleted,2);
+  assert.equal(store.get(rejected),undefined);
+  assert.equal(store.get(failed),undefined);
+  assert.ok(store.get(expired));
+  assert.equal(store.maintain().deleted,0);
+  advance(1);
+  assert.equal(store.maintain().deleted,1);
+  assert.equal(store.get(expired),undefined);
+  assert.equal(store.get(uncertain).state,'uncertain');
+  assert.equal(store.get(applying).state,'applying');
+});
+
+test('uncertain requests start retention only after membership reconciliation',t=>{
+  const {store,advance,now}=setup(t);
+  const id=store.submit({...payload,username:'Reconcile_1'}).id;
+  assert.deepEqual(store.claim(id),{...payload,username:'Reconcile_1'});
+  store.recoverInterrupted();
+  advance(40*DAY);
+  assert.equal(store.maintain().deleted,0);
+  assert.equal(store.get(id).state,'uncertain');
+  assert.equal(store.get(id).finished_at,null);
+  assert.equal(store.confirmUncertain(id),true);
+  assert.equal(store.get(id).state,'applied');
+  assert.equal(store.get(id).finished_at,now());
+  advance(RETENTION);
+  assert.equal(store.maintain().deleted,1);
+  assert.equal(store.get(id),undefined);
+});
+
+test('legacy terminal rows receive a one-time 30-day migration grace period',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'realms-legacy-'));
+  const path=join(dir,'requests.sqlite');
+  const id=randomUUID();
+  const legacy=new DatabaseSync(path);
+  legacy.exec(\`
+    CREATE TABLE requests (
+      id TEXT PRIMARY KEY, realm_id TEXT NOT NULL, edition TEXT NOT NULL,
+      username TEXT NOT NULL, username_key TEXT NOT NULL, reason TEXT NOT NULL,
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+      state TEXT NOT NULL, notification TEXT NOT NULL
+    );
+  \`);
+  legacy.prepare(
+    "INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification) " +
+    "VALUES (?,?,?,?,?,?,?,?,'applied','sent')"
+  ).run(id,realm.id,'Java','Legacy_1','legacy_1','',1,2);
+  legacy.close();
+
+  let now=100000000;
+  const store=new RequestStore(path,input=>input,()=>now);
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  assert.equal(store.get(id).finished_at,now);
+  assert.equal(store.maintain().deleted,0);
+  now+=RETENTION-1;
+  assert.equal(store.maintain().deleted,0);
+  now+=1;
+  assert.equal(store.maintain().deleted,1);
+  assert.equal(store.get(id),undefined);
 });
