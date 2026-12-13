@@ -29,20 +29,7 @@ test('per-realm email and approval policy is derived from trusted registry',()=>
   assert.equal(validateRequest(payload,[java]).approvalMode,'manual');
   assert.throws(()=>validateRequest({...payload,email:'player@example.test'},[java]));
   assert.throws(()=>validateRequest({...payload,email:'not-an-email'},[required]));
-  assert.equal(validateRequest(payload,[automatic]).approvalMode,'automatic');
-});
-
-test('per-realm email and approval policy is derived from trusted registry',()=>{
-  const required={...java,accessPolicy:{emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review'}};
-  const automatic={...java,accessPolicy:{emailVerification:'required',approvalMode:'automatic',eligibilityMode:'configured'}};
-  assert.deepEqual(validateRequest({...payload,email:'  Player@Example.test '},[required]),{
-    ...payload,email:'player@example.test',emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review',
-  });
-  assert.equal(validateRequest(payload,[java]).emailVerification,'disabled');
-  assert.equal(validateRequest(payload,[java]).approvalMode,'manual');
-  assert.throws(()=>validateRequest({...payload,email:'player@example.test'},[java]));
-  assert.throws(()=>validateRequest({...payload,email:'not-an-email'},[required]));
-  assert.equal(validateRequest(payload,[automatic]).approvalMode,'automatic');
+  assert.equal(validateRequest({...payload,email:'player@example.test'},[automatic]).approvalMode,'automatic');
 });
 
 test('launch policy allows only enrolled Java worlds', () => {

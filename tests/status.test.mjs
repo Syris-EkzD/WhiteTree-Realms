@@ -12,7 +12,8 @@ const sample = {
 };
 const realm = { id: 'fixture', name: 'Synthetic world', editions: ['Java', 'Bedrock'], version: null,
   javaAddress: 'public.example.com:12345', bedrockJoinUrl: null, modpack: null,
-  availability: 'active', visible: true, showConnectionDetails: true, publicMonitoring: true };
+  availability: 'active', visible: true, showConnectionDetails: true, publicMonitoring: true,
+  acceptWhitelistRequests: false, accessPolicy: {emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'} };
 test('online result retains counts, version, observation timestamp', () =>
   assert.deepEqual(parseStatus(sample, now), {
     state: 'online',
