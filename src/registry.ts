@@ -10,6 +10,7 @@ export interface Realm {
   visible: boolean;
   showConnectionDetails: boolean;
   publicMonitoring: boolean;
+  acceptWhitelistRequests: boolean;
 }
 // All registry content is public, even when omitted from the rendered page.
 // Never commit private addresses, credentials or webhooks.
@@ -26,6 +27,7 @@ export const realms: readonly Realm[] = [
     visible: true,
     showConnectionDetails: true,
     publicMonitoring: true,
+    acceptWhitelistRequests: false,
   },
   {
     id: 'arcane-homestead-lite',
@@ -39,6 +41,7 @@ export const realms: readonly Realm[] = [
     visible: true,
     showConnectionDetails: false,
     publicMonitoring: false,
+    acceptWhitelistRequests: true,
   },
 ];
 export const discordInvite: string | null = 'https://discord.gg/u3FGYpBet';

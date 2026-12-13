@@ -1,3 +1,4 @@
+import { renderRequestForm } from './request-form.js';
 import { realms, discordInvite, monitoringAddress, showsConnectionDetails, type Realm } from './registry.js';
 import { checkRealm, initialRealmStatus, summarize, safeLink, type Status } from './status.js';
 const worlds = realms.filter((r) => r.visible);
@@ -118,4 +119,5 @@ const discord = document.querySelector('#discord')!;
 if (invite) discord.append(link('Join our Discord', invite));
 else discord.textContent = 'Discord invite pending confirmation.';
 refresh.addEventListener('click', () => void update());
+renderRequestForm(document.querySelector<HTMLElement>('#whitelist-request')!, realms);
 void update();
