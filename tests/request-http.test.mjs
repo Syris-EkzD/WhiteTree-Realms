@@ -6,7 +6,7 @@ import { RequestStore } from '../service/request-store.mjs';
 import { createRequestServers } from '../service/http.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
 
-const realm={id:'arcane',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java']};
+const realm={id:'arcane',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java'],accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}};
 const input={realmId:'arcane',edition:'Java',username:'Player_1',reason:'<script>test</script>'};
 const siteOrigin='https://site.example.test';
 const adminOrigin='https://admin.example.test';
@@ -18,7 +18,7 @@ async function setup(t) {
   const emails=[],members=new Set(),calls=[];
   let failMail=false,failAdd=false,blockAdd=null;
   const {publicServer,privateServer}=createRequestServers({
-    store,validate,siteOrigin,adminOrigin,ownerLogin,ownerRecipient:'owner@example.test',now:()=>clock,
+    store,validate,siteOrigin,adminOrigin,ownerLogin,ownerRecipient:'owner@example.test',now:()=>clock,verificationSecret:'test-only-verification-secret-at-least-32-bytes',
     mail:{send:async m=>{emails.push(m);if(failMail)throw Error('mail');return true;}},
     membership:{
       hasMember:async r=>members.has(r.username),
@@ -30,11 +30,13 @@ async function setup(t) {
   const pub='http://127.0.0.1:'+publicServer.address().port;
   const priv='http://127.0.0.1:'+privateServer.address().port;
   const send=(data=input,origin=siteOrigin)=>fetch(pub+'/requests',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)});
+  const verify=(id,code,origin=siteOrigin)=>fetch(pub+'/requests/'+id+'/verify',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({code})});
+  const resend=(id,origin=siteOrigin)=>fetch(pub+'/requests/'+id+'/resend',{method:'POST',headers:{origin,'content-type':'application/json'},body:'{}'});
   const get=(path,login=ownerLogin)=>fetch(priv+path,{headers:{'tailscale-user-login':login}});
   const post=(path,csrf,origin=adminOrigin,login=ownerLogin)=>fetch(priv+path,{method:'POST',headers:{origin,'tailscale-user-login':login,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf})});
   const id=()=>store.listReviewable().items[0].id;
   const csrf=async(path,action)=>{const html=await (await get(path)).text();const match=html.match(new RegExp('action="'+path+'/'+action+'"><input type="hidden" name="csrf" value="([^"]+)"'));assert.ok(match);return match[1];};
-  return {pub,priv,store,send,get,post,id,csrf,emails,members,calls,advance:ms=>clock+=ms,disable:()=>policy=[{...realm,acceptWhitelistRequests:false}],failMail:()=>failMail=true,failAdd:()=>failAdd=true,block:p=>blockAdd=p};
+  return {pub,priv,store,send,verify,resend,get,post,id,csrf,emails,members,calls,advance:ms=>clock+=ms,setPolicy:value=>policy=[value],disable:()=>policy=[{...realm,acceptWhitelistRequests:false}],failMail:()=>failMail=true,failAdd:()=>failAdd=true,block:p=>blockAdd=p};
 }
 
 test('public intake, fixed email, separate private review, and deliberate approval',async t=>{
@@ -144,4 +146,55 @@ test('private review queue exposes older unresolved records through keyset pagin
   assert.equal((secondHtml.match(/<li>/g)||[]).length,1);
   assert.ok(secondHtml.includes('Newest requests'));
   assert.equal((await x.get('/?before=not-a-valid-cursor')).status,400);
+});
+
+
+test('required email verification gates manual review and owner notification',async t=>{
+  const required={...realm,accessPolicy:{emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review'}};
+  const x=await setup(t);x.setPolicy(required);
+  const response=await x.send({...input,email:'Player@Example.test'});
+  assert.equal(response.status,202);
+  const result=await response.json();
+  assert.equal(result.status,'verification_required');
+  assert.equal(x.store.get(result.requestId).applicant_email,'player@example.test');
+  assert.equal(x.store.listReviewable().items.length,0);
+  assert.equal(x.emails.length,1);
+  assert.equal(x.emails[0].to,'player@example.test');
+  const code=x.emails[0].text.match(/\b(\d{6})\b/)[1];
+  assert.equal((await x.verify(result.requestId,'000000')).status,400);
+  const verified=await x.verify(result.requestId,code);
+  assert.equal(verified.status,202);
+  assert.deepEqual(await verified.json(),{status:'pending_approval'});
+  assert.equal(x.emails.length,2);
+  assert.equal(x.emails[1].to,ownerLogin);
+  assert.ok(x.emails[1].text.includes('Verified email: player@example.test'));
+  assert.equal(x.store.listReviewable().items.length,1);
+});
+
+test('email verification is bounded, one-time and resends respect cooldown',async t=>{
+  const required={...realm,accessPolicy:{emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review'}};
+  const x=await setup(t);x.setPolicy(required);
+  const response=await x.send({...input,email:'Player@Example.test'});
+  const {requestId}=await response.json();
+  assert.equal((await x.resend(requestId)).status,429);
+  for(let i=0;i<5;i++) {
+    const bad=await x.verify(requestId,'999999');
+    assert.ok([400,429].includes(bad.status));
+  }
+  assert.equal(x.store.get(requestId).email_verification_attempts,5);
+  x.advance(60_001);
+  assert.equal((await x.resend(requestId)).status,202);
+  assert.equal(x.store.get(requestId).email_verification_attempts,0);
+  const latest=x.emails.at(-1).text.match(/\b(\d{6})\b/)[1];
+  assert.equal((await x.verify(requestId,latest)).status,202);
+  assert.equal((await x.verify(requestId,latest)).status,400);
+});
+
+test('automatic mode fails closed without eligibility and identity adapters',async t=>{
+  const automatic={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'automatic',eligibilityMode:'configured'}};
+  const x=await setup(t);x.setPolicy(automatic);
+  const response=await x.send(input);
+  assert.equal(response.status,503);
+  assert.equal(x.store.listReviewable().items.length,0);
+  assert.equal(x.calls.length,0);
 });

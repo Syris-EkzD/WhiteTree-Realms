@@ -78,7 +78,8 @@ export function createRequestServers(options) {
     });
   }
   const publicServer = server(async(req,res)=>{
-    if (req.url !== '/requests') return respond(res,404,{error:'Not found.'});
+    const actionMatch = new RegExp('^/requests/(' + UUID + ')/(verify|resend)$').exec(req.url ?? '');
+    if (req.url !== '/requests' && !actionMatch) return respond(res,404,{error:'Not found.'});
     if (req.headers.origin !== siteOrigin) return respond(res,403,{error:'Origin not allowed.'});
     res.setHeader('Access-Control-Allow-Origin',siteOrigin);
     res.setHeader('Vary','Origin');
@@ -88,12 +89,41 @@ export function createRequestServers(options) {
     }
     if (req.method !== 'POST') return respond(res,405,{error:'Method not allowed.'});
     if (!contentType(req,'application/json')) return respond(res,415,{error:'Expected JSON.'});
-    let input;
-    try { input = validate(JSON.parse(await readBody(req))); }
-    catch { return respond(res,400,{error:'Invalid request.'}); }
-    const result = await workflow.submit(input);
-    if (result === 'rate_limited') return respond(res,429,{error:'Too many requests. Try again later.'});
-    return respond(res,202,{status:'received'});
+    let data;
+    try {
+      data = JSON.parse(await readBody(req));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid body.');
+    } catch { return respond(res,400,{error:'Invalid request.'}); }
+
+    let result;
+    if (req.url === '/requests') {
+      try { result = await workflow.submit(validate(data)); }
+      catch { return respond(res,400,{error:'Invalid request.'}); }
+    } else {
+      const [,id,action] = actionMatch;
+      if (action === 'verify' && (Object.keys(data).length !== 1 || typeof data.code !== 'string' || data.code.length > 32))
+        return respond(res,400,{error:'Invalid verification request.'});
+      if (action === 'resend' && Object.keys(data).length !== 0)
+        return respond(res,400,{error:'Invalid resend request.'});
+      result = action === 'verify'
+        ? await workflow.verifyEmail(id,data.code)
+        : await workflow.resendEmail(id);
+    }
+    const status = result?.status;
+    if (status === 'rate_limited' || status === 'locked') return respond(res,429,{error:'Too many attempts. Try again later.'});
+    if (status === 'cooldown') return respond(res,429,{error:'Please wait before requesting another code.'});
+    if (status === 'verification_unavailable' || status === 'automatic_unavailable' || status === 'unavailable')
+      return respond(res,503,{error:'This access path is not currently available.'});
+    if (status === 'invalid' || status === 'expired' || status === 'ineligible' ||
+        status === 'identity_required' || status === 'policy_changed')
+      return respond(res,400,{status});
+    if (status === 'verification_delivery_failed')
+      return respond(res,503,{status,requestId:result.requestId});
+    if (status === 'applied') return respond(res,200,{status});
+    if (status === 'failed' || status === 'uncertain')
+      return respond(res,503,{status:'processing_unconfirmed'});
+    if (status === 'duplicate') return respond(res,202,{status:'already_received'});
+    return respond(res,202,result);
   });
   const privateServer = server(async(req,res)=>{
     if (req.socket.remoteAddress !== '127.0.0.1' || req.headers['tailscale-user-login'] !== ownerLogin)
@@ -133,12 +163,14 @@ export function createRequestServers(options) {
     if (req.method === 'GET' && !action) {
       const row = store.get(id);
       if (!row) return page(res,404,'Request not found','');
-      const pending = row.state==='pending' && row.expires_at>now();
-      const state = row.state==='pending' && !pending ? 'expired' : row.state;
+      const emailVerified = row.email_verification_required === 0 || row.email_verified_at !== null;
+      const pending = row.state==='pending' && row.expires_at>now() && emailVerified && row.approval_mode==='manual';
+      const state = row.state==='pending' && row.expires_at<=now() ? 'expired' :
+        row.state==='pending' && !emailVerified ? 'awaiting email verification' : row.state;
       return page(res,200,'Whitelist request',
         '<dl><dt>World</dt><dd>'+escape(row.realm_id)+'</dd><dt>Edition</dt><dd>'+escape(row.edition)+
         '</dd><dt>Username</dt><dd>'+escape(row.username)+'</dd><dt>Reason</dt><dd>'+escape(row.reason)+
-        '</dd><dt>State</dt><dd>'+escape(state)+'</dd><dt>Email</dt><dd>'+escape(row.notification)+'</dd></dl>'+
+        '</dd><dt>State</dt><dd>'+escape(state)+'</dd><dt>Applicant email</dt><dd>'+escape(row.email_verified_at ? row.applicant_email : row.email_verification_required ? 'not verified' : 'not collected')+'</dd><dt>Owner notification</dt><dd>'+escape(row.notification)+'</dd></dl>'+
         (pending?form(id,'approve')+form(id,'reject'):row.state==='uncertain'?form(id,'reconcile'):''));
     }
     if (req.method !== 'POST' || !action) return respond(res,405,{error:'Method not allowed.'});
