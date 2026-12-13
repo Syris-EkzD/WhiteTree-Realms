@@ -91,6 +91,7 @@ test('review queue paginates all unresolved records and filters expired pending 
   advance(86400001);
   for(let i=0;i<101;i++){
     if(i>0 && i%50===0) advance(86400001);
+    else if(i>0 && i%10===0) advance(600001);
     const username='Player_'+i;
     const created=store.submit({...payload,username});
     assert.equal(created.result,'created');
