@@ -32,3 +32,22 @@ The original ZIP predates the repository baseline. Its SHA-256 is `dbf4c99c2c515
 3. Obtain owner acceptance for M1. Configure AMP Discord notifications under M2; deploy and configure DNS only at the authorized M3 boundary. Do not represent this source package as a published or accepted site.
 
 References: WhiteTree Archives development workflow, WT-ENG 1.1, WT-QA 1.0, Armory lean engineering; https://mcstatus.io/docs; https://www.minecraft.net/en-us/usage-guidelines; GitHub Pages custom domain documentation linked in README.
+
+
+## M4 configurable whitelist enrollment — 2026-12-14 PHT
+
+The owner approved independent per-realm settings for applicant email verification and access approval. [Issue #4](https://github.com/Syris-EkzD/WhiteTree-Realms/issues/4) is the authoritative contract.
+
+- `emailVerification`: `disabled` or `required`.
+- `approvalMode`: `manual` or `automatic`.
+- `eligibilityMode`: `manual_review` or `configured`.
+- Initial Arcane Homestead Lite posture: email verification disabled, manual approval, administrator review for eligibility. PookieBear remains excluded from requests.
+- Email-disabled requests do not collect or persist applicant email. Required verification uses a six-digit one-time code, HMAC-protected storage, 10-minute expiry, five attempts, 60-second resend cooldown and three sends per request. The runtime supplies a minimum-32-byte `verificationSecret`; no provider credentials are committed.
+- Manual requests enter the private administrator queue only after any required email verification. Automatic requests require both configured server-side eligibility and trusted Minecraft identity-binding adapters. Email ownership or a submitted username alone never grants game access. Automatic mode fails closed if adapters are absent.
+- SQLite migration preserves existing records. Pending expiry remains 24 hours and terminal retention remains 30 days from final transition.
+
+**Current source candidate:** draft [PR #5](https://github.com/Syris-EkzD/WhiteTree-Realms/pull/5), head `3654323c0d423ba843fa99763e7088ad003ad3f3`, based on accepted source `e17186277a957bf64bdb6290f6cc01c8f219c02d`.
+
+**CI evidence:** [run #49155965453](https://github.com/Syris-EkzD/WhiteTree-Realms/actions/runs/49155965453), Node 24.15.0, `npm ci`, 38/38 tests, `npm run build` including TypeScript no-emit and Vite production build. S00 compared all 15 changed-path blob SHAs between the candidate and CI synthetic merge `523b9f192eb90c0f8f375c0fcccc1ff8dad0bbd2`; all 15 matched.
+
+**Not yet qualified:** independent cumulative review; actual browser form journey; SMTP provider delivery and secret provisioning; private Tailscale Serve identity forwarding; AMP membership adapter and live whitelist confirmation; MixAuth/game identity binding; runtime deployment. The API origin is still unconfigured in the static frontend, and no production entrypoint is present. PR #5 remains draft. No merge, deployment, live email, AMP or Minecraft operations have occurred.

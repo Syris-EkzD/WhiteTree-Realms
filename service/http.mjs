@@ -97,8 +97,9 @@ export function createRequestServers(options) {
 
     let result;
     if (req.url === '/requests') {
-      try { result = await workflow.submit(data); }
+      try { validate(data); }
       catch { return respond(res,400,{error:'Invalid request.'}); }
+      result = await workflow.submit(data);
     } else {
       const [,id,action] = actionMatch;
       if (action === 'verify' && (Object.keys(data).length !== 1 || typeof data.code !== 'string' || data.code.length > 32))
