@@ -18,7 +18,7 @@ function respond(res, status, body, type = 'application/json; charset=utf-8') {
   res.writeHead(status, {
     'Content-Type': type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
     'Referrer-Policy':'strict-origin',
-    'Content-Security-Policy':"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    'Content-Security-Policy':"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'",
   });
   res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
 }
@@ -110,7 +110,7 @@ export function createRequestServers(options) {
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(value))
           return respond(res,400,{error:'Invalid review cursor.'});
         const decoded = Buffer.from(value,'base64url').toString('utf8');
-        const cursor = /^(\\d{1,16}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(decoded);
+        const cursor = /^(\d{1,16}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(decoded);
         if (!cursor || Buffer.from(decoded).toString('base64url') !== value ||
             !Number.isSafeInteger(Number(cursor[1])))
           return respond(res,400,{error:'Invalid review cursor.'});
@@ -129,7 +129,6 @@ export function createRequestServers(options) {
     }
     const match = requestPath.exec(privateUrl.pathname);
     if (!match || privateUrl.search) return respond(res,404,{error:'Not found.'});
-    if (!match) return respond(res,404,{error:'Not found.'});
     const [,id,action] = match;
     if (req.method === 'GET' && !action) {
       const row = store.get(id);

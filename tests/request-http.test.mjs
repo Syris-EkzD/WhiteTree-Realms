@@ -53,12 +53,15 @@ test('public intake, fixed email, separate private review, and deliberate approv
   assert.ok(x.emails[0].text.includes(adminOrigin+path));
   assert.equal((await fetch(x.pub+path,{headers:{'tailscale-user-login':ownerLogin}})).status,404);
   assert.equal((await x.get(path,'not-owner')).status,403);
-  const reviewResponse=await x.get(path);\n  assert.equal(reviewResponse.headers.get('referrer-policy'),'strict-origin');\n  const review=await reviewResponse.text();
+  const reviewResponse=await x.get(path);
+  assert.equal(reviewResponse.headers.get('referrer-policy'),'strict-origin');
+  const review=await reviewResponse.text();
   assert.ok(review.includes('&lt;script&gt;test&lt;/script&gt;'));
   assert.equal((await x.get(path+'/approve')).status,405);
   assert.equal(x.calls.length,0);
   const token=await x.csrf(path,'approve');
-  assert.equal((await x.post(path+'/approve',token,'https://evil.example.test')).status,403);\n  assert.equal((await x.post(path+'/approve',token,'null')).status,403);
+  assert.equal((await x.post(path+'/approve',token,'https://evil.example.test')).status,403);
+  assert.equal((await x.post(path+'/approve',token,'null')).status,403);
   assert.equal((await x.post(path+'/approve',token,adminOrigin,'not-owner')).status,403);
   assert.equal((await x.post(path+'/reject',token)).status,403);
   assert.equal((await x.post(path+'/approve','invalid')).status,403);
@@ -121,10 +124,10 @@ test('policy disabled after submission blocks approval; public routes reject oth
 
 test('private review queue exposes older unresolved records through keyset pagination',async t=>{
   const x=await setup(t);
-  const insert=x.store.db.prepare(`
-    INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification)
-    VALUES (?,?,?,?,?,?,?,?,'uncertain','failed')
-  `);
+  const insert=x.store.db.prepare(
+    "INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification) " +
+    "VALUES (?,?,?,?,?,?,?,?,'uncertain','failed')"
+  );
   for(let i=0;i<101;i++){
     const username='Player_'+i;
     insert.run(randomUUID(),'arcane','Java',username,username.toLowerCase(),'',
@@ -132,7 +135,7 @@ test('private review queue exposes older unresolved records through keyset pagin
   }
   const first=await x.get('/');
   const firstHtml=await first.text();
-  const next=firstHtml.match(/href="\\/\\?before=([A-Za-z0-9_-]+)"/);
+  const next=firstHtml.match(/href="[^"]*before=([A-Za-z0-9_-]+)"/);
   assert.ok(next,'first page should expose an older-requests link');
   assert.equal((firstHtml.match(/<li>/g)||[]).length,100);
   const second=await x.get('/?before='+next[1]);

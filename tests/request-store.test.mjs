@@ -34,7 +34,7 @@ test('durable requests, notification failure and duplicate suppression', t=>{
     assert.equal(second.recordNotification(created.id,'failed'),false);
     assert.deepEqual(second.claim(created.id),payload);
     assert.equal(store.claim(created.id),null);
-    assert.equal(store.reject(created.id),false);
+    assert.equal(second.reject(created.id),false);
     assert.equal(second.finish(created.id,'applied'),true);
     assert.equal(store.finish(created.id,'applied'),false);
     assert.equal(store.get(created.id).state,'applied');
@@ -89,14 +89,13 @@ test('review queue paginates all unresolved records and filters expired pending 
   const {store,advance}=setup(t);
   const expired=store.submit({...payload,username:'Expired_1'}).id;
   advance(86400001);
-  const firstBatch=[];
   for(let i=0;i<101;i++){
     if(i>0 && i%50===0) advance(86400001);
-    const created=store.submit({...payload,username:'Player_'+i});
+    const username='Player_'+i;
+    const created=store.submit({...payload,username});
     assert.equal(created.result,'created');
-    assert.deepEqual(store.claim(created.id),{...payload,username:'Player_'+i});
+    assert.deepEqual(store.claim(created.id),{...payload,username});
     store.recoverInterrupted();
-    firstBatch.push(created.id);
   }
   assert.equal(store.get(expired).state,'expired');
   const page1=store.listReviewable();
