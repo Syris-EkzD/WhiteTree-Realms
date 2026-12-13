@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="A directory of WhiteTree Realms, a friends-only Minecraft community."
+    />
+    <meta name="theme-color" content="#14251f" />
+    <title>WhiteTree Realms — Our worlds</title>
+    <link rel="icon" href="./src/tree.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <a class="skip" href="#worlds">Skip to worlds</a>
+    <header class="wrap header">
+      <a class="brand" href="./" aria-label="WhiteTree Realms home"
+        ><img src="./src/tree.svg" alt="" width="44" height="44" /><span
+          >WHITE<span class="accent">TREE</span><small>REALMS</small></span
+        ></a
+      >
+      <nav aria-label="Main navigation"><a href="#worlds">Worlds</a><a href="#join">How to join</a></nav>
+    </header>
+    <main class="wrap">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="eyebrow">PRIVATE COMMUNITY · FRIENDS ONLY</p>
+          <h1 id="hero-title">
+            A place to<br />
+            <em>call home.</em>
+          </h1>
+          <p>
+            Multiple worlds. One community. Find your next adventure, check player counts, and jump back
+            into the game.
+          </p>
+          <a class="primary" href="#worlds">Explore our worlds <span aria-hidden="true">↓</span></a>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <svg viewBox="0 0 420 300" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="275" cy="102" r="60" fill="#c8d49d" opacity=".75" />
+            <path d="M0 222L68 154 108 185 189 100 266 179 319 130 420 216V300H0Z" fill="#344c3d" />
+            <path d="M0 255L94 210 160 236 245 175 330 225 420 188V300H0Z" fill="#233e33" />
+            <g fill="#a8c39a">
+              <path d="M211 48l-26 55h16l-31 37h26l-34 40h38v72h23v-72h38l-34-40h26l-31-37h16z" />
+              <path d="M67 136l-19 37h11l-24 30h25v50h15v-50h25l-24-30h11z" />
+              <path d="M345 151l-16 34h10l-22 28h21v40h14v-40h21l-22-28h10z" />
+            </g>
+            <path d="M0 273Q100 251 210 273T420 267V300H0Z" fill="#192e26" />
+            <g fill="#e3c080">
+              <circle cx="129" cy="71" r="2" />
+              <circle cx="345" cy="62" r="3" />
+              <circle cx="92" cy="112" r="2" />
+            </g>
+          </svg>
+        </div>
+      </section>
+      <section id="worlds" aria-labelledby="worlds-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">SERVER DIRECTORY</p>
+            <h2 id="worlds-title">Our worlds</h2>
+          </div>
+          <button hidden id="refresh" type="button">↻ Refresh status</button>
+        </div>
+        <div class="summary" aria-live="polite">
+          <div><span>Worlds</span><strong id="world-count">—</strong></div>
+          <div><span>Reported online</span><strong id="online-count">—</strong></div>
+          <div><span>Reported players</span><strong id="player-count">—</strong></div>
+        </div>
+        <p id="status-note" class="muted" role="status">
+          Status is a snapshot and may be cached. Java status does not verify Bedrock access. A +
+          indicates partial coverage.
+        </p>
+        <div id="cards" class="cards"></div>
+        <noscript>Enable JavaScript to display the server directory and status.</noscript>
+      </section>
+      <section id="join" class="join">
+        <div>
+          <p class="eyebrow">COMMUNITY ACCESS</p>
+          <h2>Come play with us.</h2>
+          <p>
+            Our worlds are for friends. Ask the server administrator to approve your account before
+            joining. A reachable server does not guarantee you are on the whitelist.
+          </p>
+        </div>
+        <div id="discord" class="discord"></div>
+      </section>
+    </main>
+    <footer class="wrap footer">
+      <span>WhiteTree Realms · Hosted for friends</span
+      ><span>Unofficial community. Not approved by or associated with Mojang or Microsoft.</span>
+    </footer>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>
