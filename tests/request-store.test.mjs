@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { RequestStore } from '../service/request-store.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
 
@@ -87,7 +88,6 @@ test('global intake cap survives another connection and rolls over',t=>{
 
 test('review queue paginates all unresolved records and filters expired pending rows in SQL',t=>{
   const {store,advance}=setup(t);
-  const expired=store.submit({...payload,username:'Expired_1'}).id;
   advance(86400001);
   for(let i=0;i<101;i++){
     if(i>0 && i%50===0) advance(86400001);
@@ -98,7 +98,13 @@ test('review queue paginates all unresolved records and filters expired pending 
     assert.deepEqual(store.claim(created.id),{...payload,username});
     store.recoverInterrupted();
   }
-  assert.equal(store.get(expired).state,'expired');
+  const expiredPending = randomUUID();
+  const now = store.now();
+  store.db.prepare(
+    "INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification) " +
+    "VALUES (?,?,?,?,?,?,?,?,'pending','failed')"
+  ).run(expiredPending,realm.id,'Java','Expired_1','expired_1','',now-100,now-1);
+  assert.equal(store.get(expiredPending).state,'pending');
   const page1=store.listReviewable();
   assert.equal(page1.items.length,100);
   assert.ok(page1.nextCursor);
@@ -106,6 +112,6 @@ test('review queue paginates all unresolved records and filters expired pending 
   assert.equal(page2.items.length,1);
   assert.equal(page2.nextCursor,null);
   assert.equal(new Set([...page1.items,...page2.items].map(row=>row.id)).size,101);
-  assert.ok(![...page1.items,...page2.items].some(row=>row.id===expired));
+  assert.ok(![...page1.items,...page2.items].some(row=>row.id===expiredPending));
   assert.throws(()=>store.listReviewable({before:{createdAt:1,id:'invalid'}}));
 });
