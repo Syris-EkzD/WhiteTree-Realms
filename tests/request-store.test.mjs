@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { RequestStore } from '../service/request-store.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
 
-const realm = {id:'synthetic',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java']};
+const realm = {id:'synthetic',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java'],accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}};
 const payload = {realmId:realm.id,edition:'Java',username:'Example_1',reason:'Friend'};
 const DAY = 86_400_000;
 const RETENTION = 30 * DAY;
@@ -36,7 +36,7 @@ test('durable requests, notification failure and duplicate suppression', t=>{
     assert.equal(second.get(created.id).notification,'failed');
     assert.equal(second.recordNotification(created.id,'sent'),true);
     assert.equal(second.recordNotification(created.id,'failed'),false);
-    assert.deepEqual(second.claim(created.id),payload);
+    assert.deepEqual(second.claim(created.id),{...payload,{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
     assert.equal(store.claim(created.id),null);
     assert.equal(second.reject(created.id),false);
     assert.equal(second.finish(created.id,'applied'),true);
@@ -66,7 +66,7 @@ test('policy changes, rejection, expiration and uncertain recovery deny executio
   assert.equal(store.claim(b),null);
   assert.equal(store.get(b).state,'expired');
   const c=store.submit(payload).id;
-  assert.deepEqual(store.claim(c),payload);
+  assert.deepEqual(store.claim(c),{...payload,{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
   assert.equal(store.recoverInterrupted(),1);
   assert.equal(store.get(c).state,'uncertain');
   assert.equal(store.claim(c),null);
@@ -125,7 +125,7 @@ test('review queue paginates all unresolved records and filters expired pending 
 test('terminal retention starts at final transition, not request creation',t=>{
   const {store,advance,now}=setup(t);
   const id=store.submit({...payload,username:'Retention_1'}).id;
-  assert.deepEqual(store.claim(id),{...payload,username:'Retention_1'});
+  assert.deepEqual(store.claim(id),{...payload,username:'Retention_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
   advance(20*DAY);
   assert.equal(store.finish(id,'applied'),true);
   const finishedAt=now();
@@ -145,7 +145,7 @@ test('rejected, failed and expired records are purged while unresolved work is r
   assert.equal(store.get(rejected).finished_at,now());
 
   const failed=store.submit({...payload,username:'Failed_1'}).id;
-  assert.deepEqual(store.claim(failed),{...payload,username:'Failed_1'});
+  assert.deepEqual(store.claim(failed),{...payload,username:'Failed_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
   advance(2*DAY);
   assert.equal(store.finish(failed,'failed'),true);
   assert.equal(store.get(failed).finished_at,now());
@@ -158,12 +158,12 @@ test('rejected, failed and expired records are purged while unresolved work is r
   assert.equal(store.get(expired).finished_at,expiredAt);
 
   const uncertain=store.submit({...payload,username:'Uncertain_1'}).id;
-  assert.deepEqual(store.claim(uncertain),{...payload,username:'Uncertain_1'});
+  assert.deepEqual(store.claim(uncertain),{...payload,username:'Uncertain_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
   assert.equal(store.recoverInterrupted(),1);
   assert.equal(store.get(uncertain).finished_at,null);
 
   const applying=store.submit({...payload,username:'Applying_1'}).id;
-  assert.deepEqual(store.claim(applying),{...payload,username:'Applying_1'});
+  assert.deepEqual(store.claim(applying),{...payload,username:'Applying_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
 
   advance(RETENTION-1);
   assert.equal(store.maintain().deleted,2);
@@ -181,7 +181,7 @@ test('rejected, failed and expired records are purged while unresolved work is r
 test('uncertain requests start retention only after membership reconciliation',t=>{
   const {store,advance,now}=setup(t);
   const id=store.submit({...payload,username:'Reconcile_1'}).id;
-  assert.deepEqual(store.claim(id),{...payload,username:'Reconcile_1'});
+  assert.deepEqual(store.claim(id),{...payload,username:'Reconcile_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
   store.recoverInterrupted();
   advance(40*DAY);
   assert.equal(store.maintain().deleted,0);
