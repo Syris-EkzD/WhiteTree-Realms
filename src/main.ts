@@ -1,5 +1,5 @@
-import { realms, discordInvite, type Realm } from './registry.js';
-import { checkRealm, status, summarize, safeLink, type Status } from './status.js';
+import { realms, discordInvite, monitoringAddress, showsConnectionDetails, type Realm } from './registry.js';
+import { checkRealm, initialRealmStatus, summarize, safeLink, type Status } from './status.js';
 const worlds = realms.filter((r) => r.visible);
 const cards = document.querySelector<HTMLDivElement>('#cards')!;
 const refresh = document.querySelector<HTMLButtonElement>('#refresh')!;
@@ -43,30 +43,34 @@ function renderCard(r: Realm, s: Status) {
     s.players === null ? '—' : s.max === null ? String(s.players) : `${s.players} / ${s.max}`,
   );
   fact(facts, 'Access', 'Whitelist only (intended)');
+  if (r.modpack) fact(facts, 'Modpack', r.modpack);
   body.append(facts);
   const join = el('div', undefined, 'join-details');
   join.append(el('h4', 'Joining instructions'));
-  if (r.editions.includes('Java')) {
-    const p = el('p', 'Java: ');
-    p.append(
-      r.javaAddress
-        ? el('code', r.javaAddress)
-        : document.createTextNode('Address pending confirmation.'),
-    );
-    join.append(p);
+  if (!showsConnectionDetails(r)) {
+    join.append(el('p', 'Connection details are not listed. Ask the administrator through Discord.'));
+  } else {
+    if (r.editions.includes('Java')) {
+      const p = el('p', 'Java: ');
+      p.append(
+        r.javaAddress
+          ? el('code', r.javaAddress)
+          : document.createTextNode('Address pending confirmation.'),
+      );
+      join.append(p);
+    }
+    if (r.editions.includes('Bedrock')) {
+      const p = el('p', 'Bedrock: ');
+      const url = safeLink(r.bedrockJoinUrl, ['wdn.gg']);
+      p.append(
+        url
+          ? link('Open join instructions', url)
+          : document.createTextNode('Join link pending confirmation.'),
+      );
+      join.append(p);
+    }
+    if (!r.editions.length) join.append(el('p', 'Edition and connection details pending confirmation.'));
   }
-  if (r.editions.includes('Bedrock')) {
-    const p = el('p', 'Bedrock: ');
-    const url = safeLink(r.bedrockJoinUrl, ['wdn.gg']);
-    p.append(
-      url
-        ? link('Open join instructions', url)
-        : document.createTextNode('Join link pending confirmation.'),
-    );
-    join.append(p);
-  }
-  if (!r.editions.length) join.append(el('p', 'Edition and connection details pending confirmation.'));
-  if (r.modpack) join.append(el('p', `Modpack: ${r.modpack}`));
   join.append(el('p', 'Ask the administrator to whitelist your account before joining.'));
   body.append(join);
   const note = el(
@@ -80,24 +84,23 @@ function renderCard(r: Realm, s: Status) {
 }
 function render() {
   cards.replaceChildren(
-    ...worlds.map((r) => renderCard(r, states.get(r.id) ?? status('unknown', 'Status not checked.'))),
+    ...worlds.map((r) => renderCard(r, states.get(r.id) ?? initialRealmStatus(r))),
   );
   const summary = summarize([...states.values()]);
   document.querySelector('#world-count')!.textContent = String(worlds.length);
   document.querySelector('#online-count')!.textContent = summary.online;
   document.querySelector('#player-count')!.textContent = summary.players;
 }
-refresh.hidden = !worlds.some(
-  (r) => r.availability === 'active' && r.javaAddress && r.editions.includes('Java'),
-);
+refresh.hidden = !worlds.some((r) => monitoringAddress(r) !== null);
 async function update() {
   if (refresh.disabled) return;
   const lastRefresh = Date.now();
   refresh.disabled = true;
   refresh.textContent = 'Checking…';
-  for (const r of worlds) states.set(r.id, status('checking', 'Checking availability.'));
+  for (const r of worlds) states.set(r.id, initialRealmStatus(r));
   render();
   for (const r of worlds) {
+    if (!monitoringAddress(r)) continue;
     states.set(r.id, await checkRealm(r));
     render();
   }

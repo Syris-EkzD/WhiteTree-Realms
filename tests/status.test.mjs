@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkRealm, parseStatus, status, summarize, safeLink } from '../.test-build/status.js';
-import { realms } from '../.test-build/registry.js';
+import { checkRealm, initialRealmStatus, parseStatus, status, summarize, safeLink } from '../.test-build/status.js';
+import { realms, monitoringAddress, showsConnectionDetails, validateRegistry } from '../.test-build/registry.js';
 const now = Date.now();
 const fresh = { retrieved_at: now - 1000, expires_at: now + 60000 };
 const sample = {
@@ -10,7 +10,9 @@ const sample = {
   players: { online: 3, max: 20 },
   version: { name_clean: '26.3' },
 };
-const realm = { ...realms[0], javaAddress: 'public.example.com:12345' };
+const realm = { id: 'fixture', name: 'Synthetic world', editions: ['Java', 'Bedrock'], version: null,
+  javaAddress: 'public.example.com:12345', bedrockJoinUrl: null, modpack: null,
+  availability: 'active', visible: true, showConnectionDetails: true, publicMonitoring: true };
 test('online result retains counts, version, observation timestamp', () =>
   assert.deepEqual(parseStatus(sample, now), {
     state: 'online',
@@ -49,15 +51,17 @@ test('invalid metrics are not rendered as numbers', () => {
   assert.equal(r.version, null);
 });
 test('unconfigured and administrator-declared states skip fetch', async () => {
-  const never = () => {
-    assert.fail('unexpected network');
-  };
+  let calls = 0;
+  const never = () => { calls++; throw Error('unexpected network'); };
   for (const [r, expected] of [
-    [realms[0], 'unknown'],
+    [{ ...realm, javaAddress: null }, 'unknown'],
     [{ ...realm, availability: 'maintenance' }, 'maintenance'],
     [{ ...realm, availability: 'inactive' }, 'inactive'],
-  ])
+  ]) {
+    assert.equal(initialRealmStatus(r).state, expected);
     assert.equal((await checkRealm(r, never)).state, expected);
+  }
+  assert.equal(calls, 0);
 });
 test('public request uses encoded address, fixed HTTPS provider and no credentials', async () => {
   let called = false;
@@ -102,8 +106,38 @@ test('safe links restrict scheme, credentials and host boundary', () => {
   ])
     assert.equal(safeLink(x, ['wdn.gg']), null);
 });
-test('initial registry has two unique public cards, no guessed endpoints', () => {
-  assert.equal(realms.length, 2);
-  assert.equal(new Set(realms.map((r) => r.id)).size, 2);
-  assert.ok(realms.every((r) => r.visible && r.javaAddress === null));
+test('public registry satisfies endpoint publication invariants', () => {
+  assert.doesNotThrow(() => validateRegistry(realms));
+});
+test('disabled monitoring and invisible listings never query an endpoint', async () => {
+  let calls = 0;
+  const never = () => { calls++; throw Error('unexpected network'); };
+  for (const r of [{ ...realm, publicMonitoring: false }, { ...realm, visible: false }]) {
+    assert.equal(monitoringAddress(r), null);
+    assert.equal(initialRealmStatus(r).state, 'unknown');
+    assert.equal((await checkRealm(r, never)).state, 'unknown');
+  }
+  assert.equal(calls, 0);
+});
+test('connection display and public monitoring are separate controls', () => {
+  const hidden = { ...realm, showConnectionDetails: false };
+  assert.equal(showsConnectionDetails(hidden), false);
+  assert.equal(monitoringAddress(hidden), realm.javaAddress);
+  assert.doesNotThrow(() => validateRegistry([hidden]));
+  const unmonitored = { ...realm, publicMonitoring: false };
+  assert.equal(showsConnectionDetails(unmonitored), true);
+  assert.equal(monitoringAddress(unmonitored), null);
+  assert.doesNotThrow(() => validateRegistry([unmonitored]));
+  assert.equal(showsConnectionDetails({ ...realm, visible: false }), false);
+});
+test('registry rejects unpublished endpoints and duplicate IDs', () => {
+  for (const r of [
+    { ...realm, showConnectionDetails: false, publicMonitoring: false },
+    { ...realm, visible: false },
+    { ...realm, editions: ['Bedrock'] },
+    { ...realm, showConnectionDetails: false, bedrockJoinUrl: 'https://example.wdn.gg' },
+  ]) assert.throws(() => validateRegistry([r]), /Omit nonpublic/);
+  assert.throws(() => validateRegistry([realm, realm]), /unique/);
+  const privateRealm = { ...realm, showConnectionDetails: false, publicMonitoring: false, javaAddress: null };
+  assert.doesNotThrow(() => validateRegistry([privateRealm]));
 });

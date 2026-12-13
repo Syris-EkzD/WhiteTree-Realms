@@ -1,4 +1,4 @@
-import type { Realm } from './registry.js';
+import { monitoringAddress, type Realm } from './registry.js';
 export type State = 'checking' | 'online' | 'offline' | 'unknown' | 'maintenance' | 'inactive';
 export interface Status {
   state: State;
@@ -48,16 +48,23 @@ export function parseStatus(body: unknown, now = Date.now()): Status {
     note: 'Public Java endpoint responded.',
   };
 }
-export async function checkRealm(realm: Realm, request: typeof fetch = fetch): Promise<Status> {
+export function initialRealmStatus(realm: Realm): Status {
+  if (!realm.visible) return status('unknown', 'Not listed.');
   if (realm.availability !== 'active')
     return status(realm.availability, 'Administrator-declared availability.');
-  if (!realm.javaAddress || !realm.editions.includes('Java'))
+  if (!realm.publicMonitoring) return status('unknown', 'Public monitoring disabled.');
+  if (!monitoringAddress(realm))
     return status('unknown', 'Public Java monitoring address not configured.');
+  return status('checking', 'Checking availability.');
+}
+export async function checkRealm(realm: Realm, request: typeof fetch = fetch): Promise<Status> {
+  const address = monitoringAddress(realm);
+  if (!address) return initialRealmStatus(realm);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 9000);
   try {
     const response = await request(
-      `https://api.mcstatus.io/v2/status/java/${encodeURIComponent(realm.javaAddress)}?query=false`,
+      `https://api.mcstatus.io/v2/status/java/${encodeURIComponent(address)}?query=false`,
       {
         signal: controller.signal,
         credentials: 'omit',
