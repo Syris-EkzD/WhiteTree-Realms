@@ -254,6 +254,10 @@ export class RequestStore {
       const row = this.get(id);
       if (!row || row.state !== 'pending' || row.email_verification_required !== 1 ||
           row.email_verified_at !== null || row.applicant_email !== email) return 'unavailable';
+      if (row.expires_at <= now) {
+        this.db.prepare(\"UPDATE requests SET state = 'expired', finished_at = ? WHERE id = ? AND state = 'pending'\").run(now,id);
+        return 'expired';
+      }
       if (row.email_verification_sends >= 3) return 'rate_limited';
       if (row.email_verification_sent_at !== null && now - row.email_verification_sent_at < 60_000)
         return 'cooldown';
@@ -271,8 +275,12 @@ export class RequestStore {
   verifyEmailVerification(id,hash,now = this.now()) {
     return this.transaction(() => {
       const row = this.get(id);
-      if (!row || row.state !== 'pending' || row.email_verification_required !== 1 ||
-          row.email_verified_at !== null || !row.email_verification_hash) return 'unavailable';
+      if (!row || row.state !== 'pending' || row.email_verification_required !== 1 || !row.email_verification_hash) return 'unavailable';
+      if (row.email_verified_at !== null) return 'already_verified';
+      if (row.expires_at <= now) {
+        this.db.prepare(\"UPDATE requests SET state = 'expired', finished_at = ? WHERE id = ? AND state = 'pending'\").run(now,id);
+        return 'expired';
+      }
       if (row.email_verification_expires_at === null || row.email_verification_expires_at <= now)
         return 'expired';
       if (row.email_verification_attempts >= 5) return 'locked';

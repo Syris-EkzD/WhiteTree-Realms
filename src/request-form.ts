@@ -23,7 +23,7 @@ export function renderRequestForm(
   if(!worlds.length)return;
 
   const form=document.createElement('form');
-  let currentEdition:Edition|null=null,sending=false,pendingVerificationId:string|null=null;
+  let currentEdition:Edition|null=null,sending=false,pendingVerificationId:string|null=null,completed=false;
   const world=document.createElement('select');world.id='request-world';
   world.append(...worlds.map(realm=>option(realm.id,realm.name)));
   const worldLabel=document.createElement('label');worldLabel.htmlFor=world.id;worldLabel.textContent='World';
@@ -76,10 +76,10 @@ export function renderRequestForm(
     return {response,data};
   }
   function finish(message:string) {
-    note.textContent=message;lockOriginal(true);code.disabled=true;resend.disabled=true;submit.disabled=true;
+    completed=true;note.textContent=message;lockOriginal(true);code.disabled=true;resend.disabled=true;submit.disabled=true;
   }
   form.addEventListener('submit',async event=>{
-    event.preventDefault();if(!apiBase||sending)return;
+    event.preventDefault();if(!apiBase||sending||completed)return;
     sending=true;submit.disabled=true;resend.disabled=true;
     try {
       if(pendingVerificationId) {
@@ -88,18 +88,20 @@ export function renderRequestForm(
         else if(response.ok&&data.status==='applied')finish('Your access has been approved. You can now join the server.');
         else if(data.status==='invalid')note.textContent='That code is incorrect. Check it and try again.';
         else if(data.status==='expired')note.textContent='That code expired. Request a new one.';
-        else if(data.status==='locked')finish('Too many incorrect codes. Contact the administrator for help.');
+        else if(data.status==='locked')note.textContent='Too many incorrect codes. Wait for the cooldown, then request a new code.';
+        else if(data.status==='already_verified')finish('Your email is already verified. Contact the administrator if your request is still pending.');
         else note.textContent='Verification could not be completed. Contact the administrator if this continues.';
         return;
       }
-      const realm=worlds.find(entry=>entry.id===world.value);
-      if(!realm||!currentEdition)return;
-      const request=validateRequest({
+      const realm=worlds.find(entry=>entry.id===world.value);if(!realm||!currentEdition)return;
+      const validated=validateRequest({
         realmId:world.value,edition:currentEdition,username:username.value,reason:reason.value,
         ...(realm.accessPolicy.emailVerification==='required'?{email:email.value}:{}),
       },entries);
+      const request={realmId:validated.realmId,edition:validated.edition,username:validated.username,reason:validated.reason,
+        ...(validated.email?{email:validated.email}:{})};
       note.textContent='Submitting…';
-      const {response,data}=await post('/requests',request as unknown as Record<string,string>);
+      const {response,data}=await post('/requests',request);
       if(data.status==='verification_required'||data.status==='verification_delivery_failed') {
         pendingVerificationId=data.requestId;codeWrap.hidden=false;resend.hidden=false;code.required=true;
         lockOriginal(true);
@@ -118,21 +120,23 @@ export function renderRequestForm(
     } catch {note.textContent='Request could not be confirmed. Check your details or contact the administrator.';}
     finally {
       sending=false;
-      if(!pendingVerificationId&&submit.textContent!=='Requests unavailable')submit.disabled=!apiBase;
-      if(pendingVerificationId&&!codeWrap.hidden){code.disabled=false;resend.disabled=false;submit.disabled=false;}
+      if(!completed) {
+        if(!pendingVerificationId)submit.disabled=!apiBase;
+        if(pendingVerificationId&&!codeWrap.hidden){code.disabled=false;resend.disabled=false;submit.disabled=false;}
+      }
     }
   });
   resend.addEventListener('click',async()=>{
-    if(!apiBase||!pendingVerificationId||sending)return;
+    if(!apiBase||!pendingVerificationId||sending||completed)return;
     sending=true;resend.disabled=true;
     try {
       const {response,data}=await post('/requests/'+pendingVerificationId+'/resend');
       if(response.ok&&data.status==='verification_sent')note.textContent='A new verification code has been sent.';
       else if(data.status==='cooldown')note.textContent='Please wait 60 seconds between code requests.';
-      else if(data.status==='rate_limited')finish('The verification resend limit was reached. Contact the administrator.');
+      else if(data.status==='rate_limited')finish('The verification resend limit was reached. Please contact the administrator.');
       else note.textContent='A new code could not be sent. Try again later.';
     } catch {note.textContent='The verification service is unavailable.';}
-    finally {sending=false;resend.disabled=false;}
+    finally {sending=false;if(!completed)resend.disabled=false;}
   });
   world.addEventListener('change',changeWorld);
   form.append(worldLabel,world,editions,usernameLabel,username,emailWrap,reasonLabel,reason,codeWrap,submit,resend);

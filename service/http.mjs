@@ -97,7 +97,7 @@ export function createRequestServers(options) {
 
     let result;
     if (req.url === '/requests') {
-      try { result = await workflow.submit(validate(data)); }
+      try { result = await workflow.submit(data); }
       catch { return respond(res,400,{error:'Invalid request.'}); }
     } else {
       const [,id,action] = actionMatch;
@@ -110,13 +110,13 @@ export function createRequestServers(options) {
         : await workflow.resendEmail(id);
     }
     const status = result?.status;
-    if (status === 'rate_limited' || status === 'locked') return respond(res,429,{error:'Too many attempts. Try again later.'});
-    if (status === 'cooldown') return respond(res,429,{error:'Please wait before requesting another code.'});
+    if (status === 'rate_limited' || status === 'locked') return respond(res,429,{status,error:'Too many attempts. Try again later.'});
+    if (status === 'cooldown') return respond(res,429,{status,error:'Please wait before requesting another code.'});
     if (status === 'verification_unavailable' || status === 'automatic_unavailable' || status === 'unavailable')
       return respond(res,503,{error:'This access path is not currently available.'});
-    if (status === 'invalid' || status === 'expired' || status === 'ineligible' ||
+    if (status === 'invalid' || status === 'expired' || status === 'already_verified' || status === 'ineligible' ||
         status === 'identity_required' || status === 'policy_changed')
-      return respond(res,400,{status});
+      return respond(res,status === 'already_verified' ? 409 : 400,{status});
     if (status === 'verification_delivery_failed')
       return respond(res,503,{status,requestId:result.requestId});
     if (status === 'applied') return respond(res,200,{status});
