@@ -50,7 +50,8 @@ export function renderRequestForm(host: HTMLElement, entries: readonly Realm[], 
   function setEdition(edition: Edition) {
     username.value = '';
     usernameLabel.textContent = edition === 'Java' ? 'Minecraft username' : 'Xbox gamertag';
-    username.maxLength = edition === 'Java' ? 16 : 0;
+    if (edition === 'Java') username.maxLength = 16;
+    else username.removeAttribute('maxlength');
   }
 
   function changeWorld() {
