@@ -229,3 +229,36 @@ test('automatic mode rejects an unbound identity without touching the whitelist'
   assert.equal(x.calls.length,0);
   assert.equal(x.store.get(x.store.db.prepare('SELECT id FROM requests').get().id).state,'rejected');
 });
+
+
+test('configured eligibility is checked before manual approval',async t=>{
+  const configured={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'configured'}};
+  const x=await setup(t,{eligibility:{isEligible:async request=>request.realmId==='arcane'}});
+  x.setPolicy(configured);
+  const response=await x.send(input);
+  assert.equal(response.status,202);
+  assert.deepEqual(await response.json(),{status:'pending_approval'});
+  assert.equal(x.emails.length,1);
+  assert.equal(x.store.listReviewable().items.length,1);
+});
+
+test('configured eligibility rejection prevents manual review and notification',async t=>{
+  const configured={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'configured'}};
+  const x=await setup(t,{eligibility:{isEligible:async()=>false}});
+  x.setPolicy(configured);
+  const response=await x.send(input);
+  assert.equal(response.status,400);
+  assert.deepEqual(await response.json(),{status:'ineligible'});
+  assert.equal(x.emails.length,0);
+  assert.equal(x.calls.length,0);
+  assert.equal(x.store.listReviewable().items.length,0);
+});
+
+test('configured eligibility fails closed when no eligibility adapter exists',async t=>{
+  const configured={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'configured'}};
+  const x=await setup(t);x.setPolicy(configured);
+  const response=await x.send(input);
+  assert.equal(response.status,503);
+  assert.equal(x.emails.length,0);
+  assert.equal(x.store.listReviewable().items.length,0);
+});

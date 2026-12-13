@@ -113,7 +113,7 @@ export function createRequestServers(options) {
     const status = result?.status;
     if (status === 'rate_limited' || status === 'locked') return respond(res,429,{status,error:'Too many attempts. Try again later.'});
     if (status === 'cooldown') return respond(res,429,{status,error:'Please wait before requesting another code.'});
-    if (status === 'verification_unavailable' || status === 'automatic_unavailable' || status === 'unavailable')
+    if (status === 'verification_unavailable' || status === 'eligibility_unavailable' || status === 'automatic_unavailable' || status === 'unavailable')
       return respond(res,503,{error:'This access path is not currently available.'});
     if (status === 'invalid' || status === 'expired' || status === 'already_verified' || status === 'ineligible' ||
         status === 'identity_required' || status === 'policy_changed')

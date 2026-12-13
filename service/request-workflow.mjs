@@ -68,19 +68,33 @@ export function createWorkflow({
       store.reject(id);
       return 'policy_changed';
     }
+    if(request.eligibilityMode==='configured') {
+      if(typeof eligibility?.isEligible!=='function') {
+        const claimed=store.claim(id);
+        if(claimed)store.finish(id,'failed');
+        return 'eligibility_unavailable';
+      }
+      try {
+        if(await eligibility.isEligible(request)!==true) {
+          store.reject(id);
+          return 'ineligible';
+        }
+      } catch {
+        const claimed=store.claim(id);
+        if(claimed)store.finish(id,'failed');
+        return 'unavailable';
+      }
+    }
     if(request.approvalMode==='manual') {
       await notifyOwner(id);
       return 'pending_approval';
     }
-    if(typeof eligibility?.isEligible!=='function'||typeof identity?.isBound!=='function') {
-      store.reject(id);
+    if(typeof identity?.isBound!=='function') {
+      const claimed=store.claim(id);
+      if(claimed)store.finish(id,'failed');
       return 'automatic_unavailable';
     }
     try {
-      if(await eligibility.isEligible(request)!==true) {
-        store.reject(id);
-        return 'ineligible';
-      }
       if(await identity.isBound(request)!==true) {
         store.reject(id);
         return 'identity_required';
@@ -98,8 +112,9 @@ export function createWorkflow({
       const request=validate(input);
       if(request.emailVerification==='required'&&!verification)
         return {status:'verification_unavailable'};
-      if(request.approvalMode==='automatic'&&
-         (typeof eligibility?.isEligible!=='function'||typeof identity?.isBound!=='function'))
+      if(request.eligibilityMode==='configured'&&typeof eligibility?.isEligible!=='function')
+        return {status:'eligibility_unavailable'};
+      if(request.approvalMode==='automatic'&&typeof identity?.isBound!=='function')
         return {status:'automatic_unavailable'};
       const created=store.submit(request);
       if(created.result!=='created')return {status:created.result};

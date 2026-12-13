@@ -40,7 +40,7 @@ The owner approved independent per-realm settings for applicant email verificati
 
 - `emailVerification`: `disabled` or `required`.
 - `approvalMode`: `manual` or `automatic`.
-- `eligibilityMode`: `manual_review` or `configured`.
+- `eligibilityMode`: `manual_review` (administrator review is the eligibility gate) or `configured` (backend eligibility adapter runs before either approval mode).
 - Initial Arcane Homestead Lite posture: email verification disabled, manual approval, administrator review for eligibility. PookieBear remains excluded from requests.
 - Email-disabled requests do not collect or persist applicant email. Required verification uses a six-digit one-time code, HMAC-protected storage, 10-minute expiry, five attempts, 60-second resend cooldown and three sends per request. The runtime supplies a minimum-32-byte `verificationSecret`; no provider credentials are committed.
 - Manual requests enter the private administrator queue only after any required email verification. Automatic requests require both configured server-side eligibility and trusted Minecraft identity-binding adapters. Email ownership or a submitted username alone never grants game access. Automatic mode fails closed if adapters are absent.

@@ -52,8 +52,10 @@ export function renderRequestForm(
   function changeWorld() {
     const realm=worlds.find(entry=>entry.id===world.value);if(!realm)return;
     const allowed=eligibleEditions(realm,supported);editions.replaceChildren();reason.value='';email.value='';
-    emailWrap.hidden=realm.accessPolicy.emailVerification==='disabled';
-    email.required=realm.accessPolicy.emailVerification==='required';
+    const emailRequired=realm.accessPolicy.emailVerification==='required';
+    if(emailRequired&&!emailWrap.isConnected)form.insertBefore(emailWrap,reasonLabel);
+    if(!emailRequired&&emailWrap.isConnected)emailWrap.remove();
+    email.required=emailRequired;
     const first=allowed[0];if(!first)return;
     if(allowed.length===1) {
       const fixed=document.createElement('p');fixed.textContent='Edition: '+first;editions.append(fixed);
@@ -139,6 +141,6 @@ export function renderRequestForm(
     finally {sending=false;if(!completed)resend.disabled=false;}
   });
   world.addEventListener('change',changeWorld);
-  form.append(worldLabel,world,editions,usernameLabel,username,emailWrap,reasonLabel,reason,codeWrap,submit,resend);
+  form.append(worldLabel,world,editions,usernameLabel,username,reasonLabel,reason,codeWrap,submit,resend);
   host.append(form);changeWorld();lockOriginal(false);
 }
