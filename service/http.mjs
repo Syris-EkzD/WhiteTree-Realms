@@ -17,7 +17,7 @@ function httpsOrigin(value) {
 function respond(res, status, body, type = 'application/json; charset=utf-8') {
   res.writeHead(status, {
     'Content-Type': type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
-    'Referrer-Policy':'no-referrer',
+    'Referrer-Policy':'strict-origin',
     'Content-Security-Policy':"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   });
   res.end(type.startsWith('application/json') ? JSON.stringify(body) : body);
@@ -98,13 +98,37 @@ export function createRequestServers(options) {
   const privateServer = server(async(req,res)=>{
     if (req.socket.remoteAddress !== '127.0.0.1' || req.headers['tailscale-user-login'] !== ownerLogin)
       return respond(res,403,{error:'Administrator access required.'});
-    if (req.method === 'GET' && req.url === '/') {
-      const rows = store.listReviewable().filter(row=>row.state==='uncertain'||row.expires_at>now());
+    const privateUrl = new URL(req.url ?? '/', adminOrigin);
+    if (req.method === 'GET' && privateUrl.pathname === '/') {
+      const keys = [...privateUrl.searchParams.keys()];
+      const cursors = privateUrl.searchParams.getAll('before');
+      if (keys.some(key => key !== 'before') || cursors.length > 1)
+        return respond(res,400,{error:'Invalid review cursor.'});
+      let before = null;
+      if (cursors.length) {
+        const value = cursors[0];
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(value))
+          return respond(res,400,{error:'Invalid review cursor.'});
+        const decoded = Buffer.from(value,'base64url').toString('utf8');
+        const cursor = /^(\\d{1,16}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(decoded);
+        if (!cursor || Buffer.from(decoded).toString('base64url') !== value ||
+            !Number.isSafeInteger(Number(cursor[1])))
+          return respond(res,400,{error:'Invalid review cursor.'});
+        before = {createdAt:Number(cursor[1]),id:cursor[2]};
+      }
+      const result = store.listReviewable({before});
+      const rows = result.items;
+      const next = result.nextCursor
+        ? Buffer.from(result.nextCursor.createdAt + ':' + result.nextCursor.id).toString('base64url')
+        : null;
+      const navigation = (before ? '<p><a href="/">Newest requests</a></p>' : '') +
+        (next ? '<p><a href="/?before=' + next + '">Older requests</a></p>' : '');
       return page(res,200,'Review requests','<ul>'+rows.map(row=>
         '<li><a href="/requests/'+row.id+'">'+escape(row.username)+' — '+escape(row.realm_id)+
-        '</a> ('+escape(row.state)+', email '+escape(row.notification)+')</li>').join('')+'</ul>');
+        '</a> ('+escape(row.state)+', email '+escape(row.notification)+')</li>').join('')+'</ul>' + navigation);
     }
-    const match = requestPath.exec(req.url ?? '');
+    const match = requestPath.exec(privateUrl.pathname);
+    if (!match || privateUrl.search) return respond(res,404,{error:'Not found.'});
     if (!match) return respond(res,404,{error:'Not found.'});
     const [,id,action] = match;
     if (req.method === 'GET' && !action) {

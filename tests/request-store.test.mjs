@@ -41,6 +41,17 @@ test('durable requests, notification failure and duplicate suppression', t=>{
   } finally {second.close();}
 });
 
+test('historical approval does not permanently suppress a new administrator-reviewed request',t=>{
+  const {store}=setup(t);
+  const first=store.submit(payload).id;
+  assert.deepEqual(store.claim(first),payload);
+  assert.equal(store.finish(first,'applied'),true);
+  const second=store.submit(payload);
+  assert.equal(second.result,'created');
+  assert.notEqual(second.id,first);
+  assert.equal(store.submit({...payload,username:'example_1'}).result,'duplicate');
+});
+
 test('policy changes, rejection, expiration and uncertain recovery deny execution',t=>{
   const {store,advance,disable}=setup(t);
   const a=store.submit(payload).id;
@@ -72,4 +83,29 @@ test('global intake cap survives another connection and rolls over',t=>{
     advance(600001);
     assert.equal(second.submit({...payload,username:'Player10'}).result,'created');
   } finally {second.close();}
+});
+
+test('review queue paginates all unresolved records and filters expired pending rows in SQL',t=>{
+  const {store,advance}=setup(t);
+  const expired=store.submit({...payload,username:'Expired_1'}).id;
+  advance(86400001);
+  const firstBatch=[];
+  for(let i=0;i<101;i++){
+    if(i>0 && i%50===0) advance(86400001);
+    const created=store.submit({...payload,username:'Player_'+i});
+    assert.equal(created.result,'created');
+    assert.deepEqual(store.claim(created.id),{...payload,username:'Player_'+i});
+    store.recoverInterrupted();
+    firstBatch.push(created.id);
+  }
+  assert.equal(store.get(expired).state,'expired');
+  const page1=store.listReviewable();
+  assert.equal(page1.items.length,100);
+  assert.ok(page1.nextCursor);
+  const page2=store.listReviewable({before:page1.nextCursor});
+  assert.equal(page2.items.length,1);
+  assert.equal(page2.nextCursor,null);
+  assert.equal(new Set([...page1.items,...page2.items].map(row=>row.id)).size,101);
+  assert.ok(![...page1.items,...page2.items].some(row=>row.id===expired));
+  assert.throws(()=>store.listReviewable({before:{createdAt:1,id:'invalid'}}));
 });

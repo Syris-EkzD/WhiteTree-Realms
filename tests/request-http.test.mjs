@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { RequestStore } from '../service/request-store.mjs';
 import { createRequestServers } from '../service/http.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
@@ -31,7 +32,7 @@ async function setup(t) {
   const send=(data=input,origin=siteOrigin)=>fetch(pub+'/requests',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)});
   const get=(path,login=ownerLogin)=>fetch(priv+path,{headers:{'tailscale-user-login':login}});
   const post=(path,csrf,origin=adminOrigin,login=ownerLogin)=>fetch(priv+path,{method:'POST',headers:{origin,'tailscale-user-login':login,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf})});
-  const id=()=>store.listReviewable()[0].id;
+  const id=()=>store.listReviewable().items[0].id;
   const csrf=async(path,action)=>{const html=await (await get(path)).text();const match=html.match(new RegExp('action="'+path+'/'+action+'"><input type="hidden" name="csrf" value="([^"]+)"'));assert.ok(match);return match[1];};
   return {pub,priv,store,send,get,post,id,csrf,emails,members,calls,advance:ms=>clock+=ms,disable:()=>policy=[{...realm,acceptWhitelistRequests:false}],failMail:()=>failMail=true,failAdd:()=>failAdd=true,block:p=>blockAdd=p};
 }
@@ -52,12 +53,12 @@ test('public intake, fixed email, separate private review, and deliberate approv
   assert.ok(x.emails[0].text.includes(adminOrigin+path));
   assert.equal((await fetch(x.pub+path,{headers:{'tailscale-user-login':ownerLogin}})).status,404);
   assert.equal((await x.get(path,'not-owner')).status,403);
-  const review=await (await x.get(path)).text();
+  const reviewResponse=await x.get(path);\n  assert.equal(reviewResponse.headers.get('referrer-policy'),'strict-origin');\n  const review=await reviewResponse.text();
   assert.ok(review.includes('&lt;script&gt;test&lt;/script&gt;'));
   assert.equal((await x.get(path+'/approve')).status,405);
   assert.equal(x.calls.length,0);
   const token=await x.csrf(path,'approve');
-  assert.equal((await x.post(path+'/approve',token,'https://evil.example.test')).status,403);
+  assert.equal((await x.post(path+'/approve',token,'https://evil.example.test')).status,403);\n  assert.equal((await x.post(path+'/approve',token,'null')).status,403);
   assert.equal((await x.post(path+'/approve',token,adminOrigin,'not-owner')).status,403);
   assert.equal((await x.post(path+'/reject',token)).status,403);
   assert.equal((await x.post(path+'/approve','invalid')).status,403);
@@ -116,4 +117,27 @@ test('policy disabled after submission blocks approval; public routes reject oth
   assert.equal((await x.post(path+'/approve',token)).status,409);
   assert.equal(x.store.get(id).state,'pending');
   assert.equal(x.calls.length,0);
+});
+
+test('private review queue exposes older unresolved records through keyset pagination',async t=>{
+  const x=await setup(t);
+  const insert=x.store.db.prepare(`
+    INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification)
+    VALUES (?,?,?,?,?,?,?,?,'uncertain','failed')
+  `);
+  for(let i=0;i<101;i++){
+    const username='Player_'+i;
+    insert.run(randomUUID(),'arcane','Java',username,username.toLowerCase(),'',
+      100000000+i,100000000+i+86400000);
+  }
+  const first=await x.get('/');
+  const firstHtml=await first.text();
+  const next=firstHtml.match(/href="\\/\\?before=([A-Za-z0-9_-]+)"/);
+  assert.ok(next,'first page should expose an older-requests link');
+  assert.equal((firstHtml.match(/<li>/g)||[]).length,100);
+  const second=await x.get('/?before='+next[1]);
+  const secondHtml=await second.text();
+  assert.equal((secondHtml.match(/<li>/g)||[]).length,1);
+  assert.ok(secondHtml.includes('Newest requests'));
+  assert.equal((await x.get('/?before=not-a-valid-cursor')).status,400);
 });

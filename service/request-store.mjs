@@ -58,7 +58,7 @@ export class RequestStore {
       const usernameKey = request.username.toLowerCase();
       const duplicate = this.db.prepare(`
         SELECT id FROM requests WHERE realm_id = ? AND edition = ? AND username_key = ?
-          AND state IN ('pending','applying','applied','uncertain') LIMIT 1
+          AND state IN ('pending','applying','uncertain') LIMIT 1
       `).get(request.realmId, request.edition, usernameKey);
       if (duplicate) return { result: 'duplicate' };
       const recent = this.db.prepare('SELECT COUNT(*) AS count FROM requests WHERE created_at > ?');
@@ -109,8 +109,37 @@ export class RequestStore {
     return this.db.prepare("UPDATE requests SET state = 'uncertain' WHERE state = 'applying'").run().changes;
   }
 
-  listReviewable() {
-    return this.db.prepare("SELECT * FROM requests WHERE state IN ('pending','uncertain') ORDER BY created_at DESC LIMIT 100").all();
+  listReviewable({before = null, limit = 100} = {}) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new Error('Review page limit must be between 1 and 100.');
+    if (before && (!Number.isSafeInteger(before.createdAt) ||
+        typeof before.id !== 'string' || !new RegExp('^' + '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' + '
+
+  confirmUncertain(id) {
+    return this.db.prepare("UPDATE requests SET state = 'applied' WHERE id = ? AND state = 'uncertain'").run(id).changes === 1;
+  }
+
+  close() { this.db.close(); }
+}
+).test(before.id)))
+      throw new Error('Invalid review cursor.');
+    const cursorClause = before
+      ? ' AND (created_at < ? OR (created_at = ? AND id < ?))'
+      : '';
+    const params = [this.now()];
+    if (before) params.push(before.createdAt,before.createdAt,before.id);
+    params.push(limit + 1);
+    const rows = this.db.prepare(
+      "SELECT * FROM requests WHERE (state IN ('applying','uncertain') OR (state = 'pending' AND expires_at > ?))" +
+      cursorClause + " ORDER BY created_at DESC, id DESC LIMIT ?"
+    ).all(...params);
+    const hasMore = rows.length > limit;
+    const items = rows.slice(0,limit);
+    const last = items.at(-1);
+    return {
+      items,
+      nextCursor: hasMore && last ? {createdAt:last.created_at,id:last.id} : null,
+    };
   }
 
   confirmUncertain(id) {
