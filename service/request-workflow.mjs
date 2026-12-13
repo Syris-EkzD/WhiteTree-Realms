@@ -63,7 +63,7 @@ export function createWorkflow({
       store.reject(id);
       return 'policy_changed';
     }
-    if(request.approvalMode!==row.approval_mode||
+    if(request.approvalMode!==row.approval_mode||request.eligibilityMode!==row.eligibility_mode||
        request.emailVerification!==(row.email_verification_required?'required':'disabled')) {
       store.reject(id);
       return 'policy_changed';

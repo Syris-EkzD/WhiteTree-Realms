@@ -21,7 +21,7 @@ function setup(t) {
   const clock = ()=>now;
   const store = new RequestStore(path,validate,clock);
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
-  return {store,path,validate,clock,now:()=>now,advance:ms=>{now+=ms;},disable:()=>{policy=[{...realm,acceptWhitelistRequests:false}];}};
+  return {store,path,validate,clock,now:()=>now,advance:ms=>{now+=ms;},setPolicy:value=>{policy=[value];},disable:()=>{policy=[{...realm,acceptWhitelistRequests:false}];}};
 }
 
 test('durable requests, notification failure and duplicate suppression', t=>{
@@ -275,4 +275,14 @@ test('email verification cannot outlive the 24-hour request window',t=>{
   now+=DAY+1;
   assert.equal(store.verifyEmailVerification(id,'a'.repeat(64),now),'expired');
   assert.equal(store.get(id).state,'expired');
+});
+
+
+test('eligibility policy changes invalidate existing requests before approval',t=>{
+  const {store,setPolicy}=setup(t);
+  const id=store.submit(payload).id;
+  assert.equal(store.get(id).eligibility_mode,'manual_review');
+  setPolicy({...realm,accessPolicy:{...realm.accessPolicy,eligibilityMode:'configured'}});
+  assert.equal(store.claim(id),null);
+  assert.equal(store.get(id).state,'pending');
 });
