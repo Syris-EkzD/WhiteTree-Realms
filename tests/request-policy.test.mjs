@@ -32,9 +32,22 @@ test('per-realm email and approval policy is derived from trusted registry',()=>
   assert.equal(validateRequest(payload,[automatic]).approvalMode,'automatic');
 });
 
+test('per-realm email and approval policy is derived from trusted registry',()=>{
+  const required={...java,accessPolicy:{emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review'}};
+  const automatic={...java,accessPolicy:{emailVerification:'required',approvalMode:'automatic',eligibilityMode:'configured'}};
+  assert.deepEqual(validateRequest({...payload,email:'  Player@Example.test '},[required]),{
+    ...payload,email:'player@example.test',emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review',
+  });
+  assert.equal(validateRequest(payload,[java]).emailVerification,'disabled');
+  assert.equal(validateRequest(payload,[java]).approvalMode,'manual');
+  assert.throws(()=>validateRequest({...payload,email:'player@example.test'},[java]));
+  assert.throws(()=>validateRequest({...payload,email:'not-an-email'},[required]));
+  assert.equal(validateRequest(payload,[automatic]).approvalMode,'automatic');
+});
+
 test('launch policy allows only enrolled Java worlds', () => {
   assert.deepEqual(eligibleRealms(realms,requestEditions).map(r=>r.id),['arcane-homestead-lite']);
-  assert.deepEqual(validateRequest(payload,[java]),payload);
+  assert.deepEqual(validateRequest(payload,[java]),{...payload,emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   assert.equal(validateRequest({...payload,reason:undefined},[java]).reason,'');
   for (const data of [{...payload,edition:'Bedrock'},{...payload,realmId:'unknown'},{...payload,username:'x;op Player'},
     {...payload,username:'Name\n'}, {...payload,username:'ab'}, {...payload,username:'x'.repeat(17)}, {...payload,reason:'x'.repeat(241)},

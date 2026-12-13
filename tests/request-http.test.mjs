@@ -47,7 +47,7 @@ test('public intake, fixed email, separate private review, and deliberate approv
   const created=await x.send();
   assert.equal(created.status,202);
   assert.equal(created.headers.get('access-control-allow-origin'),siteOrigin);
-  assert.deepEqual(await created.json(),{status:'received'});
+  assert.deepEqual(await created.json(),{status:'pending_approval'});
   assert.equal((await x.send({...input,username:'player_1'})).status,202);
   assert.equal(x.emails.length,1);
   assert.equal(x.emails[0].to,ownerLogin);

@@ -36,7 +36,7 @@ test('durable requests, notification failure and duplicate suppression', t=>{
     assert.equal(second.get(created.id).notification,'failed');
     assert.equal(second.recordNotification(created.id,'sent'),true);
     assert.equal(second.recordNotification(created.id,'failed'),false);
-    assert.deepEqual(second.claim(created.id),{...payload,{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+    assert.deepEqual(second.claim(created.id),{...payload,emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
     assert.equal(store.claim(created.id),null);
     assert.equal(second.reject(created.id),false);
     assert.equal(second.finish(created.id,'applied'),true);
@@ -48,7 +48,7 @@ test('durable requests, notification failure and duplicate suppression', t=>{
 test('historical approval does not permanently suppress a new administrator-reviewed request',t=>{
   const {store}=setup(t);
   const first=store.submit(payload).id;
-  assert.deepEqual(store.claim(first),payload);
+  assert.deepEqual(store.claim(first),{...payload,emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   assert.equal(store.finish(first,'applied'),true);
   const second=store.submit(payload);
   assert.equal(second.result,'created');
@@ -66,7 +66,7 @@ test('policy changes, rejection, expiration and uncertain recovery deny executio
   assert.equal(store.claim(b),null);
   assert.equal(store.get(b).state,'expired');
   const c=store.submit(payload).id;
-  assert.deepEqual(store.claim(c),{...payload,{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+  assert.deepEqual(store.claim(c),{...payload,emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   assert.equal(store.recoverInterrupted(),1);
   assert.equal(store.get(c).state,'uncertain');
   assert.equal(store.claim(c),null);
@@ -98,7 +98,7 @@ test('review queue paginates all unresolved records and filters expired pending 
     const username='Player_'+i;
     const created=store.submit({...payload,username});
     assert.equal(created.result,'created');
-    assert.deepEqual(store.claim(created.id),{...payload,username});
+    assert.deepEqual(store.claim(created.id),{...payload,username,emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
     store.recoverInterrupted();
   }
   const expiredPending = randomUUID();
@@ -125,7 +125,7 @@ test('review queue paginates all unresolved records and filters expired pending 
 test('terminal retention starts at final transition, not request creation',t=>{
   const {store,advance,now}=setup(t);
   const id=store.submit({...payload,username:'Retention_1'}).id;
-  assert.deepEqual(store.claim(id),{...payload,username:'Retention_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+  assert.deepEqual(store.claim(id),{...payload,username:'Retention_1',emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   advance(20*DAY);
   assert.equal(store.finish(id,'applied'),true);
   const finishedAt=now();
@@ -145,7 +145,7 @@ test('rejected, failed and expired records are purged while unresolved work is r
   assert.equal(store.get(rejected).finished_at,now());
 
   const failed=store.submit({...payload,username:'Failed_1'}).id;
-  assert.deepEqual(store.claim(failed),{...payload,username:'Failed_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+  assert.deepEqual(store.claim(failed),{...payload,username:'Failed_1',emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   advance(2*DAY);
   assert.equal(store.finish(failed,'failed'),true);
   assert.equal(store.get(failed).finished_at,now());
@@ -158,12 +158,12 @@ test('rejected, failed and expired records are purged while unresolved work is r
   assert.equal(store.get(expired).finished_at,expiredAt);
 
   const uncertain=store.submit({...payload,username:'Uncertain_1'}).id;
-  assert.deepEqual(store.claim(uncertain),{...payload,username:'Uncertain_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+  assert.deepEqual(store.claim(uncertain),{...payload,username:'Uncertain_1',emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   assert.equal(store.recoverInterrupted(),1);
   assert.equal(store.get(uncertain).finished_at,null);
 
   const applying=store.submit({...payload,username:'Applying_1'}).id;
-  assert.deepEqual(store.claim(applying),{...payload,username:'Applying_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+  assert.deepEqual(store.claim(applying),{...payload,username:'Applying_1',emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
 
   advance(RETENTION-1);
   assert.equal(store.maintain().deleted,2);
@@ -181,7 +181,7 @@ test('rejected, failed and expired records are purged while unresolved work is r
 test('uncertain requests start retention only after membership reconciliation',t=>{
   const {store,advance,now}=setup(t);
   const id=store.submit({...payload,username:'Reconcile_1'}).id;
-  assert.deepEqual(store.claim(id),{...payload,username:'Reconcile_1',{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}});
+  assert.deepEqual(store.claim(id),{...payload,username:'Reconcile_1',emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'});
   store.recoverInterrupted();
   advance(40*DAY);
   assert.equal(store.maintain().deleted,0);
@@ -224,4 +224,55 @@ test('legacy terminal rows receive a one-time 30-day migration grace period',t=>
   now+=1;
   assert.equal(store.maintain().deleted,1);
   assert.equal(store.get(id),undefined);
+});
+
+
+test('unverified email requests cannot be reviewed or claimed until a one-time code is verified',t=>{
+  const required={...realm,accessPolicy:{emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review'}};
+  const dir=mkdtempSync(join(tmpdir(),'realms-email-'));
+  const path=join(dir,'requests.sqlite');
+  let now=100000000;
+  const validate=input=>validateRequest(input,[required]);
+  const store=new RequestStore(path,validate,()=>now);
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  const request=validate({...payload,email:'Player@Example.test'});
+  const id=store.submit(request).id;
+  assert.equal(store.get(id).applicant_email,'player@example.test');
+  assert.equal(store.get(id).email_verification_required,1);
+  assert.equal(store.listReviewable().items.length,0);
+  assert.equal(store.claim(id),null);
+  const good='a'.repeat(64),bad='b'.repeat(64);
+  assert.equal(store.issueEmailVerification(id,'player@example.test',good,now),'issued');
+  assert.equal(store.issueEmailVerification(id,'player@example.test',good,now),'cooldown');
+  assert.equal(store.verifyEmailVerification(id,bad,now),'invalid');
+  assert.equal(store.get(id).email_verification_attempts,1);
+  now+=60001;
+  assert.equal(store.issueEmailVerification(id,'player@example.test',good,now),'issued');
+  assert.equal(store.verifyEmailVerification(id,good,now),'verified');
+  assert.equal(store.verifyEmailVerification(id,good,now),'already_verified');
+  assert.equal(store.listReviewable().items.length,1);
+  assert.equal(store.claim(id).email,'player@example.test');
+});
+
+test('email-disabled requests neither collect nor persist applicant email',t=>{
+  const {store}=setup(t);
+  assert.throws(()=>store.submit({...payload,email:'person@example.test'}));
+  const id=store.submit(payload).id;
+  assert.equal(store.get(id).applicant_email,null);
+  assert.equal(store.get(id).email_verification_required,0);
+});
+
+test('email verification cannot outlive the 24-hour request window',t=>{
+  const required={...realm,accessPolicy:{emailVerification:'required',approvalMode:'manual',eligibilityMode:'manual_review'}};
+  const dir=mkdtempSync(join(tmpdir(),'realms-email-expiry-'));
+  const path=join(dir,'requests.sqlite');
+  let now=100000000;
+  const validate=input=>validateRequest(input,[required]);
+  const store=new RequestStore(path,validate,()=>now);
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  const id=store.submit(validate({...payload,email:'player@example.test'})).id;
+  assert.equal(store.issueEmailVerification(id,'player@example.test','a'.repeat(64),now),'issued');
+  now+=DAY+1;
+  assert.equal(store.verifyEmailVerification(id,'a'.repeat(64),now),'expired');
+  assert.equal(store.get(id).state,'expired');
 });
