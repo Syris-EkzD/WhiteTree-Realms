@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 const TEN_MINUTES = 600_000;
 const DAY = 86_400_000;
 const TERMINAL_RETENTION = 30 * DAY;
-const MAINTENANCE_INTERVAL = TEN_MINUTES;
 const TERMINAL_STATES = "'rejected','applied','failed','expired'";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -65,11 +64,11 @@ export class RequestStore {
         this.maintain();
       } catch {
         process.emitWarning(
-          'Whitelist request retention maintenance failed; it will retry on the next scheduled run.',
+          'Whitelist request retention maintenance failed; it will retry on the next daily run.',
           {code:'WTR_REQUEST_RETENTION'},
         );
       }
-    }, MAINTENANCE_INTERVAL);
+    }, DAY);
     this.maintenanceTimer.unref();
   }
 
