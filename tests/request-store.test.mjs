@@ -109,6 +109,8 @@ test('review queue paginates all unresolved records and filters expired pending 
   ).run(expiredPending,realm.id,'Java','Expired_1','expired_1','',now-100,now-1);
   assert.equal(store.get(expiredPending).state,'pending');
   const page1=store.listReviewable();
+  assert.equal(store.get(expiredPending).state,'expired');
+  assert.ok(Number.isSafeInteger(store.get(expiredPending).finished_at));
   assert.equal(page1.items.length,100);
   assert.ok(page1.nextCursor);
   const page2=store.listReviewable({before:page1.nextCursor});

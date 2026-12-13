@@ -1,9 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 const TEN_MINUTES = 600_000;
 const DAY = 86_400_000;
 const TERMINAL_RETENTION = 30 * DAY;
+const MAINTENANCE_INTERVAL = TEN_MINUTES;
 const TERMINAL_STATES = "'rejected','applied','failed','expired'";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -30,6 +31,15 @@ export class RequestStore {
         'finished_at INTEGER,',
         "state TEXT NOT NULL CHECK (state IN ('pending','rejected','applying','applied','failed','uncertain','expired')),",
         "notification TEXT NOT NULL CHECK (notification IN ('pending','sent','failed'))",
+        'applicant_email TEXT,',
+        'email_verification_required INTEGER NOT NULL DEFAULT 0 CHECK (email_verification_required IN (0,1)),',
+        'email_verified_at INTEGER,',
+        'email_verification_hash TEXT,',
+        'email_verification_expires_at INTEGER,',
+        'email_verification_sent_at INTEGER,',
+        'email_verification_attempts INTEGER NOT NULL DEFAULT 0,',
+        'email_verification_sends INTEGER NOT NULL DEFAULT 0,',
+        "approval_mode TEXT NOT NULL DEFAULT 'manual' CHECK (approval_mode IN ('manual','automatic'))",
         ');',
         'CREATE INDEX IF NOT EXISTS request_identity ON requests(realm_id, edition, username_key);',
         'CREATE INDEX IF NOT EXISTS request_created ON requests(created_at);',
@@ -37,6 +47,24 @@ export class RequestStore {
       const columns = this.db.prepare('PRAGMA table_info(requests)').all();
       if (!columns.some(column => column.name === 'finished_at'))
         this.db.exec('ALTER TABLE requests ADD COLUMN finished_at INTEGER');
+      const optionalColumns = [
+        ['applicant_email','TEXT'],
+        ['email_verification_required','INTEGER NOT NULL DEFAULT 0 CHECK (email_verification_required IN (0,1))'],
+        ['email_verified_at','INTEGER'],
+        ['email_verification_hash','TEXT'],
+        ['email_verification_expires_at','INTEGER'],
+        ['email_verification_sent_at','INTEGER'],
+        ['email_verification_attempts','INTEGER NOT NULL DEFAULT 0'],
+        ['email_verification_sends','INTEGER NOT NULL DEFAULT 0'],
+        ['approval_mode',"TEXT NOT NULL DEFAULT 'manual' CHECK (approval_mode IN ('manual','automatic'))"],
+      ];
+      for (const [name,definition] of optionalColumns) {
+        if (!columns.some(column => column.name === name))
+          this.db.exec('ALTER TABLE requests ADD COLUMN ' + name + ' ' + definition);
+      }
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS request_access_review ON requests(state,approval_mode,email_verification_required,email_verified_at,created_at)"
+      );
       this.db.exec(
         "CREATE INDEX IF NOT EXISTS request_retention ON requests(finished_at) " +
         "WHERE finished_at IS NOT NULL AND state IN (" + TERMINAL_STATES + ")"
@@ -64,11 +92,11 @@ export class RequestStore {
         this.maintain();
       } catch {
         process.emitWarning(
-          'Whitelist request retention maintenance failed; it will retry on the next daily run.',
+          'Whitelist request retention maintenance failed; it will retry on the next scheduled run.',
           {code:'WTR_REQUEST_RETENTION'},
         );
       }
-    }, DAY);
+    }, MAINTENANCE_INTERVAL);
     this.maintenanceTimer.unref();
   }
 
@@ -124,10 +152,13 @@ export class RequestStore {
       if (recent.get(now - TEN_MINUTES).count >= 10 || recent.get(now - DAY).count >= 50)
         return { result: 'rate_limited' };
       const id = randomUUID();
+      const emailRequired = request.emailVerification === 'required' ? 1 : 0;
       this.db.prepare(
-        "INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification) " +
-        "VALUES (?,?,?,?,?,?,?,?,'pending','pending')"
-      ).run(id, request.realmId, request.edition, request.username, usernameKey, request.reason, now, now + DAY);
+        "INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification," +
+        "applicant_email,email_verification_required,approval_mode) " +
+        "VALUES (?,?,?,?,?,?,?,?,'pending','pending',?,?,?)"
+      ).run(id, request.realmId, request.edition, request.username, usernameKey, request.reason,
+        now, now + DAY, emailRequired ? request.email : null, emailRequired, request.approvalMode);
       return { result: 'created', id };
     });
   }
@@ -144,10 +175,18 @@ export class RequestStore {
       this.expire(now);
       this.pruneTerminal(now);
       const row = this.get(id);
-      if (!row || row.state !== 'pending') return null;
-      const request = this.validate({realmId:row.realm_id, edition:row.edition, username:row.username, reason:row.reason});
+      if (!row || row.state !== 'pending' ||
+          (row.email_verification_required === 1 && row.email_verified_at === null)) return null;
+      const request = this.validate({
+        realmId:row.realm_id, edition:row.edition, username:row.username, reason:row.reason,
+        ...(row.applicant_email ? {email:row.applicant_email} : {}),
+      });
+      if (request.approvalMode !== row.approval_mode ||
+          request.emailVerification !== (row.email_verification_required ? 'required' : 'disabled'))
+        return null;
       const changed = this.db.prepare(
-        "UPDATE requests SET state = 'applying', finished_at = NULL WHERE id = ? AND state = 'pending'"
+        "UPDATE requests SET state = 'applying', finished_at = NULL WHERE id = ? AND state = 'pending' " +
+        "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)"
       ).run(id).changes;
       return changed === 1 ? request : null;
     });
@@ -158,8 +197,12 @@ export class RequestStore {
       const now = this.now();
       this.expire(now);
       this.pruneTerminal(now);
+      const row = this.get(id);
+      if (!row || row.state !== 'pending' ||
+          (row.email_verification_required === 1 && row.email_verified_at === null)) return false;
       return this.db.prepare(
-        "UPDATE requests SET state = 'rejected', finished_at = ? WHERE id = ? AND state = 'pending'"
+        "UPDATE requests SET state = 'rejected', finished_at = ? WHERE id = ? AND state = 'pending' " +
+        "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)"
       ).run(now,id).changes === 1;
     });
   }
@@ -192,7 +235,9 @@ export class RequestStore {
     if (before) params.push(before.createdAt,before.createdAt,before.id);
     params.push(limit + 1);
     const rows = this.db.prepare(
-      "SELECT * FROM requests WHERE (state IN ('applying','uncertain') OR (state = 'pending' AND expires_at > ?))" +
+      "SELECT * FROM requests WHERE (state IN ('applying','uncertain') OR " +
+      "(state = 'pending' AND approval_mode = 'manual' AND expires_at > ? " +
+      "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)))" +
       cursorClause + " ORDER BY created_at DESC, id DESC LIMIT ?"
     ).all(...params);
     const hasMore = rows.length > limit;
@@ -202,6 +247,50 @@ export class RequestStore {
       items,
       nextCursor: hasMore && last ? {createdAt:last.created_at,id:last.id} : null,
     };
+  }
+
+  issueEmailVerification(id,email,hash,now) {
+    return this.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.state !== 'pending' || row.email_verification_required !== 1 ||
+          row.email_verified_at !== null || row.applicant_email !== email) return 'unavailable';
+      if (row.email_verification_sends >= 3) return 'rate_limited';
+      if (row.email_verification_sent_at !== null && now - row.email_verification_sent_at < 60_000)
+        return 'cooldown';
+      const changed = this.db.prepare(
+        "UPDATE requests SET email_verification_hash = ?, email_verification_expires_at = ?, " +
+        "email_verification_sent_at = ?, email_verification_attempts = 0, " +
+        "email_verification_sends = email_verification_sends + 1 " +
+        "WHERE id = ? AND state = 'pending' AND email_verification_required = 1 " +
+        "AND email_verified_at IS NULL AND email_verification_sends < 3"
+      ).run(hash,now + 600_000,now,id).changes;
+      return changed === 1 ? 'issued' : 'unavailable';
+    });
+  }
+
+  verifyEmailVerification(id,hash,now = this.now()) {
+    return this.transaction(() => {
+      const row = this.get(id);
+      if (!row || row.state !== 'pending' || row.email_verification_required !== 1 ||
+          row.email_verified_at !== null || !row.email_verification_hash) return 'unavailable';
+      if (row.email_verification_expires_at === null || row.email_verification_expires_at <= now)
+        return 'expired';
+      if (row.email_verification_attempts >= 5) return 'locked';
+      const expected = Buffer.from(row.email_verification_hash,'hex');
+      const actual = Buffer.from(hash,'hex');
+      const valid = expected.length === actual.length && timingSafeEqual(expected,actual);
+      if (!valid) {
+        const attempts = row.email_verification_attempts + 1;
+        this.db.prepare('UPDATE requests SET email_verification_attempts = ? WHERE id = ? AND state = ?')
+          .run(attempts,id,'pending');
+        return attempts >= 5 ? 'locked' : 'invalid';
+      }
+      this.db.prepare(
+        "UPDATE requests SET email_verified_at = ?, email_verification_hash = NULL, " +
+        "email_verification_expires_at = NULL WHERE id = ? AND state = 'pending' AND email_verified_at IS NULL"
+      ).run(now,id);
+      return 'verified';
+    });
   }
 
   confirmUncertain(id) {
