@@ -278,8 +278,9 @@ export class RequestStore {
   verifyEmailVerification(id,hash,now = this.now()) {
     return this.transaction(() => {
       const row = this.get(id);
-      if (!row || row.state !== 'pending' || row.email_verification_required !== 1 || !row.email_verification_hash) return 'unavailable';
+      if (!row || row.state !== 'pending' || row.email_verification_required !== 1) return 'unavailable';
       if (row.email_verified_at !== null) return 'already_verified';
+      if (!row.email_verification_hash) return 'unavailable';
       if (row.expires_at <= now) {
         this.db.prepare("UPDATE requests SET state = 'expired', finished_at = ? WHERE id = ? AND state = 'pending'").run(now,id);
         return 'expired';

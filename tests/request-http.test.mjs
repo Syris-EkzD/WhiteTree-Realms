@@ -11,7 +11,7 @@ const input={realmId:'arcane',edition:'Java',username:'Player_1',reason:'<script
 const siteOrigin='https://site.example.test';
 const adminOrigin='https://admin.example.test';
 const ownerLogin='owner@example.test';
-async function setup(t) {
+async function setup(t,adapters={}) {
   let clock=100000000, policy=[realm];
   const validate=x=>validateRequest(x,policy);
   const store=new RequestStore(':memory:',validate,()=>clock);
@@ -24,6 +24,7 @@ async function setup(t) {
       hasMember:async r=>members.has(r.username),
       addMember:async r=>{calls.push(r);if(blockAdd)await blockAdd;if(failAdd)throw Error('transport');members.add(r.username);},
     },
+    eligibility:adapters.eligibility,identity:adapters.identity,
   });
   for(const s of [publicServer,privateServer]){s.listen(0,'127.0.0.1');await once(s,'listening');}
   t.after(async()=>{for(const s of [publicServer,privateServer])await new Promise(resolve=>s.close(resolve));store.close();});
@@ -187,7 +188,7 @@ test('email verification is bounded, one-time and resends respect cooldown',asyn
   assert.equal(x.store.get(requestId).email_verification_attempts,0);
   const latest=x.emails.at(-1).text.match(/\b(\d{6})\b/)[1];
   assert.equal((await x.verify(requestId,latest)).status,202);
-  assert.equal((await x.verify(requestId,latest)).status,400);
+  assert.equal((await x.verify(requestId,latest)).status,409);
 });
 
 test('automatic mode fails closed without eligibility and identity adapters',async t=>{
@@ -197,4 +198,34 @@ test('automatic mode fails closed without eligibility and identity adapters',asy
   assert.equal(response.status,503);
   assert.equal(x.store.listReviewable().items.length,0);
   assert.equal(x.calls.length,0);
+});
+
+
+test('automatic approval requires both configured eligibility and bound Minecraft identity',async t=>{
+  const automatic={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'automatic',eligibilityMode:'configured'}};
+  const x=await setup(t,{
+    eligibility:{isEligible:async request=>request.realmId==='arcane'},
+    identity:{isBound:async request=>request.username==='Player_1'},
+  });
+  x.setPolicy(automatic);
+  const response=await x.send(input);
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{status:'applied'});
+  assert.equal(x.store.get(x.store.db.prepare('SELECT id FROM requests').get().id).state,'applied');
+  assert.equal(x.calls.length,1);
+  assert.equal(x.emails.length,0);
+});
+
+test('automatic mode rejects an unbound identity without touching the whitelist',async t=>{
+  const automatic={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'automatic',eligibilityMode:'configured'}};
+  const x=await setup(t,{
+    eligibility:{isEligible:async()=>true},
+    identity:{isBound:async()=>false},
+  });
+  x.setPolicy(automatic);
+  const response=await x.send(input);
+  assert.equal(response.status,400);
+  assert.deepEqual(await response.json(),{status:'identity_required'});
+  assert.equal(x.calls.length,0);
+  assert.equal(x.store.get(x.store.db.prepare('SELECT id FROM requests').get().id).state,'rejected');
 });
