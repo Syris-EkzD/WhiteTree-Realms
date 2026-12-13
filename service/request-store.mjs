@@ -137,7 +137,10 @@ export class RequestStore {
   }
 
   submit(input) {
-    const request = this.validate(input);
+    const request = this.validate({
+      realmId:input.realmId, edition:input.edition, username:input.username, reason:input.reason,
+      ...(input.email !== undefined ? {email:input.email} : {}),
+    });
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
