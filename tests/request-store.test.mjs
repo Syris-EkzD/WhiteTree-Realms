@@ -198,14 +198,14 @@ test('legacy terminal rows receive a one-time 30-day migration grace period',t=>
   const path=join(dir,'requests.sqlite');
   const id=randomUUID();
   const legacy=new DatabaseSync(path);
-  legacy.exec(\`
-    CREATE TABLE requests (
-      id TEXT PRIMARY KEY, realm_id TEXT NOT NULL, edition TEXT NOT NULL,
-      username TEXT NOT NULL, username_key TEXT NOT NULL, reason TEXT NOT NULL,
-      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-      state TEXT NOT NULL, notification TEXT NOT NULL
-    );
-  \`);
+  legacy.exec([
+    'CREATE TABLE requests (',
+    'id TEXT PRIMARY KEY, realm_id TEXT NOT NULL, edition TEXT NOT NULL,',
+    'username TEXT NOT NULL, username_key TEXT NOT NULL, reason TEXT NOT NULL,',
+    'created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,',
+    'state TEXT NOT NULL, notification TEXT NOT NULL',
+    ');',
+  ].join('\n'));
   legacy.prepare(
     "INSERT INTO requests (id,realm_id,edition,username,username_key,reason,created_at,expires_at,state,notification) " +
     "VALUES (?,?,?,?,?,?,?,?,'applied','sent')"
