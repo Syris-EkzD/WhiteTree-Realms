@@ -51,16 +51,17 @@ test('invalid metrics are not rendered as numbers', () => {
   assert.equal(r.version, null);
 });
 test('unconfigured and administrator-declared states skip fetch', async () => {
-  const never = () => {
-    assert.fail('unexpected network');
-  };
+  let calls = 0;
+  const never = () => { calls++; throw Error('unexpected network'); };
   for (const [r, expected] of [
     [{ ...realm, javaAddress: null }, 'unknown'],
     [{ ...realm, availability: 'maintenance' }, 'maintenance'],
     [{ ...realm, availability: 'inactive' }, 'inactive'],
-  ])
+  ]) {
     assert.equal(initialRealmStatus(r).state, expected);
     assert.equal((await checkRealm(r, never)).state, expected);
+  }
+  assert.equal(calls, 0);
 });
 test('public request uses encoded address, fixed HTTPS provider and no credentials', async () => {
   let called = false;
