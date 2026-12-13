@@ -30,7 +30,7 @@ export class RequestStore {
         'expires_at INTEGER NOT NULL,',
         'finished_at INTEGER,',
         "state TEXT NOT NULL CHECK (state IN ('pending','rejected','applying','applied','failed','uncertain','expired')),",
-        "notification TEXT NOT NULL CHECK (notification IN ('pending','sent','failed'))",
+        "notification TEXT NOT NULL CHECK (notification IN ('pending','sent','failed')),",
         'applicant_email TEXT,',
         'email_verification_required INTEGER NOT NULL DEFAULT 0 CHECK (email_verification_required IN (0,1)),',
         'email_verified_at INTEGER,',

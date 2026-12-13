@@ -72,8 +72,10 @@ export function createWorkflow({
       await notifyOwner(id);
       return 'pending_approval';
     }
-    if(typeof eligibility?.isEligible!=='function'||typeof identity?.isBound!=='function')
+    if(typeof eligibility?.isEligible!=='function'||typeof identity?.isBound!=='function') {
+      store.reject(id);
       return 'automatic_unavailable';
+    }
     try {
       if(await eligibility.isEligible(request)!==true) {
         store.reject(id);
