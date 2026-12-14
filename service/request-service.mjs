@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, realpathSync, unlinkSync } from 'node:fs';
+import { chmodSync, lstatSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createServer as createNetServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -128,22 +128,21 @@ function parsePublicListen(publicListen) {
   throw new Error('Invalid public listen target.');
 }
 
-function removeStaleUnixSocket(socketPath) {
-  let stat;
+function assertUnixSocketPathAvailable(socketPath) {
   try {
-    stat = lstatSync(socketPath);
+    lstatSync(socketPath);
   } catch (error) {
     if (error?.code === 'ENOENT') return;
     throw error;
   }
-  if (!stat.isSocket())
-    throw new Error('Refusing to overwrite non-socket path for Unix listener.');
-  unlinkSync(socketPath);
+  throw new Error(
+    'Unix socket path already exists; refusing to overwrite it. Confirm the owning service is stopped and remove a stale socket manually before restarting.',
+  );
 }
 
 async function bindListener(server, target) {
   if (target.kind === 'unix') {
-    removeStaleUnixSocket(target.path);
+    assertUnixSocketPathAvailable(target.path);
     await listenNetServer(server, target.path);
     chmodSync(target.path, target.mode);
     return;
