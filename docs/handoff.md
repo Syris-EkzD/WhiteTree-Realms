@@ -81,3 +81,35 @@ Loopback TCP (`127.0.0.1`) alone does not prevent another unprivileged local pro
 - **Why no microservice or extra runtime dependencies:** Node 24's built-in `node:sqlite`, `node:http`, `node:crypto`, and `node:test` provide durable ACID state, separate listeners, HMAC/OTP primitives, and automated tests with zero additional runtime dependencies. A separate service or framework would add deployment, IPC, and maintenance overhead disproportionate to a friends-only community directory.
 - **Deliberately deferred responsibilities:** Production entrypoint/config loading, live SMTP transport and secret provisioning, host-level Tailscale Serve + systemd Unix-socket deployment, live AMP membership adapter and offline-mode qualification, MixAuth/game identity binding, and live browser QA.
 - **Proportionate architecture:** The public static directory on GitHub Pages remains completely decoupled from the optional self-hosted request service, with no public AMP exposure and minimal operational surface.
+
+## M4 corrective continuation — 2026-12-14 PHT
+
+**Owner-authorized assignment:** [PR #5 corrective continuation](https://github.com/Syris-EkzD/WhiteTree-Realms/pull/5#issuecomment-7700918117)  
+**C02 scope clarification:** [minimal fail-closed socket-path rule](https://github.com/Syris-EkzD/WhiteTree-Realms/pull/5#issuecomment-7701257632)  
+**Accepted base:** `e17186277a957bf64bdb6290f6cc01c8f219c02d`
+
+### Corrective implementation
+
+The code/test candidate is `02940429de258d01477a518bec030abcf07cbb01`, consisting of three coherent commits:
+
+- `ca8dc37087872f3d4c0d07bf922a630fd4739ead` — reconcile persisted uncertain-operation targets.
+- `2f08354798a3bd6f424f88eda721b52fac02561a` — refuse existing private socket paths.
+- `02940429de258d01477a518bec030abcf07cbb01` — add focused regression coverage.
+
+**C01 — Policy-independent historical reconciliation:** Once an operation has been validated and persisted, read-only reconciliation queries membership using the persisted realm, edition, username and reason. It no longer re-runs current public admission validation. Realm requestability being disabled, a realm becoming hidden/inactive, or email-verification policy changing cannot prevent inspection of the already-authorized operation. Reconciliation remains read-only: confirmed membership transitions uncertain to applied; absent or failed membership checks remain uncertain; the whitelist mutation is never replayed.
+
+**C02 — Minimal private socket collision protection:** Startup refuses any existing filesystem path at the configured private Unix socket location and never unlinks it automatically. The error instructs the operator to confirm the owning service is stopped before manually removing a stale socket. No liveness probes, automatic reclamation, lock manager, retries or new dependencies were added. A focused regression test starts service A and attempts service B with a different database but the same private socket path; B must fail while A remains reachable. The SIGKILL recovery test now explicitly performs stale pathname cleanup after confirming the worker process exited.
+
+### Source/test CI evidence
+
+- **Code/test candidate:** `02940429de258d01477a518bec030abcf07cbb01`
+- **GitHub Actions:** [run #49304059037](https://github.com/Syris-EkzD/WhiteTree-Realms/actions/runs/49304059037) — PASS.
+- **CI synthetic merge:** `e275d21f343485dff9b43e6d542b2132feb32b51`.
+- **Identity reconciliation:** all 19/19 changed-path blob SHAs matched between the candidate and CI synthetic merge.
+- **Environment:** Node.js 24.15.0; `npm ci` installed 16 packages and reported 0 vulnerabilities; `npm test` passed 60/60 with 0 failures; TypeScript no-emit and Vite production build passed.
+
+This CI receipt covers the exact code/test candidate above. The final PR head may be a documentation-only descendant; its exact head and latest CI/synthetic-merge evidence are recorded in the PR description and must be checked separately by the independent reviewer.
+
+### Remaining qualification
+
+No live browser journey, SMTP delivery/credentials, Tailscale Serve identity forwarding/ACLs, host filesystem permissions, AMP membership integration, MixAuth/game identity binding, or production runtime was exercised by this source/test CI. These remain separate NOT_RUN / unqualified gates. No deployment, merge, live email, AMP or Minecraft operation is authorized by this source correction.
