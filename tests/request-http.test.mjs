@@ -2,9 +2,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { RequestStore } from '../service/request-store.mjs';
 import { createRequestServers } from '../service/http.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
+
+function requestUnix(socketPath, path, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ socketPath, path, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          status: res.statusCode,
+          headers: { get: (name) => res.headers[name.toLowerCase()] ?? null },
+          text: async () => raw,
+          json: async () => JSON.parse(raw),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (body !== null && body !== undefined) req.write(String(body));
+    req.end();
+  });
+}
 
 const realm={id:'arcane',visible:true,availability:'active',acceptWhitelistRequests:true,editions:['Java'],accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'}};
 const input={realmId:'arcane',edition:'Java',username:'Player_1',reason:'<script>test</script>'};
@@ -26,18 +51,22 @@ async function setup(t,adapters={}) {
     },
     eligibility:adapters.eligibility,identity:adapters.identity,
   });
-  for(const s of [publicServer,privateServer]){s.listen(0,'127.0.0.1');await once(s,'listening');}
-  t.after(async()=>{for(const s of [publicServer,privateServer])await new Promise(resolve=>s.close(resolve));store.close();});
+  const dir = mkdtempSync(join(tmpdir(), 'realms-http-'));
+  const adminSocket = join(dir, 'admin.sock');
+  publicServer.listen(0, '127.0.0.1');
+  await once(publicServer, 'listening');
+  privateServer.listen(adminSocket);
+  await once(privateServer, 'listening');
+  t.after(async()=>{for(const s of [publicServer,privateServer])await new Promise(resolve=>s.close(resolve));store.close();rmSync(dir,{recursive:true,force:true});});
   const pub='http://127.0.0.1:'+publicServer.address().port;
-  const priv='http://127.0.0.1:'+privateServer.address().port;
   const send=(data=input,origin=siteOrigin)=>fetch(pub+'/requests',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)});
   const verify=(id,code,origin=siteOrigin)=>fetch(pub+'/requests/'+id+'/verify',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({code})});
   const resend=(id,origin=siteOrigin)=>fetch(pub+'/requests/'+id+'/resend',{method:'POST',headers:{origin,'content-type':'application/json'},body:'{}'});
-  const get=(path,login=ownerLogin)=>fetch(priv+path,{headers:{'tailscale-user-login':login}});
-  const post=(path,csrf,origin=adminOrigin,login=ownerLogin)=>fetch(priv+path,{method:'POST',headers:{origin,'tailscale-user-login':login,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf})});
+  const get=(path,login=ownerLogin)=>requestUnix(adminSocket,path,{headers:{'tailscale-user-login':login}});
+  const post=(path,csrf,origin=adminOrigin,login=ownerLogin)=>requestUnix(adminSocket,path,{method:'POST',headers:{origin,'tailscale-user-login':login,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf}).toString()});
   const id=()=>store.listReviewable().items[0].id;
   const csrf=async(path,action)=>{const html=await (await get(path)).text();const match=html.match(new RegExp('action="'+path+'/'+action+'"><input type="hidden" name="csrf" value="([^"]+)"'));assert.ok(match);return match[1];};
-  return {pub,priv,store,send,verify,resend,get,post,id,csrf,emails,members,calls,advance:ms=>clock+=ms,setPolicy:value=>policy=[value],disable:()=>policy=[{...realm,acceptWhitelistRequests:false}],failMail:()=>failMail=true,failAdd:()=>failAdd=true,block:p=>blockAdd=p};
+  return {pub,adminSocket,store,send,verify,resend,get,post,id,csrf,emails,members,calls,advance:ms=>clock+=ms,setPolicy:value=>policy=[value],disable:()=>policy=[{...realm,acceptWhitelistRequests:false}],failMail:()=>failMail=true,failAdd:()=>failAdd=true,block:p=>blockAdd=p};
 }
 
 test('public intake, fixed email, separate private review, and deliberate approval',async t=>{
@@ -204,7 +233,7 @@ test('automatic mode fails closed without eligibility and identity adapters',asy
 test('automatic approval requires both configured eligibility and bound Minecraft identity',async t=>{
   const automatic={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'automatic',eligibilityMode:'configured'}};
   const x=await setup(t,{
-    eligibility:{isEligible:async request=>request.realmId==='arcane'},
+    eligibility:{policyRevision:'rev-1',isEligible:async request=>request.realmId==='arcane'},
     identity:{isBound:async request=>request.username==='Player_1'},
   });
   x.setPolicy(automatic);
@@ -219,7 +248,7 @@ test('automatic approval requires both configured eligibility and bound Minecraf
 test('automatic mode rejects an unbound identity without touching the whitelist',async t=>{
   const automatic={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'automatic',eligibilityMode:'configured'}};
   const x=await setup(t,{
-    eligibility:{isEligible:async()=>true},
+    eligibility:{policyRevision:'rev-1',isEligible:async()=>true},
     identity:{isBound:async()=>false},
   });
   x.setPolicy(automatic);
@@ -233,7 +262,7 @@ test('automatic mode rejects an unbound identity without touching the whitelist'
 
 test('configured eligibility is checked before manual approval',async t=>{
   const configured={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'configured'}};
-  const x=await setup(t,{eligibility:{isEligible:async request=>request.realmId==='arcane'}});
+  const x=await setup(t,{eligibility:{policyRevision:'rev-1',isEligible:async request=>request.realmId==='arcane'}});
   x.setPolicy(configured);
   const response=await x.send(input);
   assert.equal(response.status,202);
@@ -244,7 +273,7 @@ test('configured eligibility is checked before manual approval',async t=>{
 
 test('configured eligibility rejection prevents manual review and notification',async t=>{
   const configured={...realm,accessPolicy:{emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'configured'}};
-  const x=await setup(t,{eligibility:{isEligible:async()=>false}});
+  const x=await setup(t,{eligibility:{policyRevision:'rev-1',isEligible:async()=>false}});
   x.setPolicy(configured);
   const response=await x.send(input);
   assert.equal(response.status,400);

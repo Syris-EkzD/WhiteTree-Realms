@@ -4,10 +4,14 @@ const DEFAULT_ADAPTER_TIMEOUT_MS = 5000;
 
 function currentEligibilityRevision(eligibility, request) {
   if (!eligibility || typeof eligibility.isEligible !== 'function') return null;
-  const rev = typeof eligibility.policyRevision === 'function'
-    ? eligibility.policyRevision(request)
-    : eligibility.policyRevision;
-  if (rev === undefined) return 'default';
+  let rev;
+  try {
+    rev = typeof eligibility.policyRevision === 'function'
+      ? eligibility.policyRevision(request)
+      : eligibility.policyRevision;
+  } catch {
+    return null;
+  }
   if (typeof rev !== 'string' || !rev.trim()) return null;
   return rev.trim();
 }
@@ -61,42 +65,48 @@ export function createWorkflow({
   }
 
   async function evaluateEligibility(id, request, { expectedRevision = null } = {}) {
+    const generation = store.beginEligibilityEvaluation(id);
+    if (!generation) return { ok: false, status: 'unavailable' };
     const revBefore = currentEligibilityRevision(eligibility, request);
     if (!revBefore) {
-      store.recordEligibility(id, 'failed', null);
+      store.recordEligibility(id, 'failed', null, { generation });
       return { ok: false, status: 'eligibility_unavailable' };
     }
     if (expectedRevision !== null && revBefore !== expectedRevision) {
-      store.reject(id, { allowPendingEligibility: true });
+      store.reject(id, { allowPendingEligibility: true, eligibilityGeneration: generation });
       return { ok: false, status: 'policy_changed' };
     }
     let eligible;
     try {
       eligible = await runWithTimeout(() => eligibility.isEligible(request), eligibilityTimeoutMs);
     } catch {
-      store.recordEligibility(id, 'failed', revBefore);
+      store.recordEligibility(id, 'failed', revBefore, { generation });
       return { ok: false, status: 'unavailable' };
     }
     if (eligible === false) {
-      store.recordEligibility(id, 'ineligible', revBefore);
+      store.recordEligibility(id, 'ineligible', revBefore, { generation });
       return { ok: false, status: 'ineligible' };
     }
     if (eligible !== true) {
-      store.recordEligibility(id, 'failed', revBefore);
+      store.recordEligibility(id, 'failed', revBefore, { generation });
       return { ok: false, status: 'unavailable' };
     }
     const revAfter = currentEligibilityRevision(eligibility, request);
-    if (!revAfter || revAfter !== revBefore || (expectedRevision !== null && revAfter !== expectedRevision)) {
-      store.reject(id, { allowPendingEligibility: true });
+    if (!revAfter) {
+      store.recordEligibility(id, 'failed', null, { generation });
+      return { ok: false, status: 'eligibility_unavailable' };
+    }
+    if (revAfter !== revBefore || (expectedRevision !== null && revAfter !== expectedRevision)) {
+      store.reject(id, { allowPendingEligibility: true, eligibilityGeneration: generation });
       return { ok: false, status: 'policy_changed' };
     }
-    if (!store.recordEligibility(id, 'eligible', revAfter))
+    if (!store.recordEligibility(id, 'eligible', revAfter, { generation }))
       return { ok: false, status: 'unavailable' };
-    return { ok: true, revision: revAfter };
+    return { ok: true, revision: revAfter, generation };
   }
 
-  async function apply(id, { eligibilityPolicyRevision = null } = {}) {
-    const request=store.claim(id, { eligibilityPolicyRevision });
+  async function apply(id, { eligibilityPolicyRevision = null, eligibilityGeneration = null } = {}) {
+    const request=store.claim(id, { eligibilityPolicyRevision, eligibilityGeneration });
     if(!request)return 'unavailable';
     const target={realmId:request.realmId,edition:request.edition,username:request.username,reason:request.reason};
     let outcome='failed';
@@ -133,40 +143,48 @@ export function createWorkflow({
       return 'policy_changed';
     }
     let eligibilityPolicyRevision = null;
+    let eligibilityGeneration = null;
     if(request.eligibilityMode==='configured') {
       const check = await evaluateEligibility(id, request);
       if(!check.ok) return check.status;
       eligibilityPolicyRevision = check.revision;
+      eligibilityGeneration = check.generation;
     }
     if(request.approvalMode==='manual') {
       await notifyOwner(id);
       return 'pending_approval';
     }
     if(typeof identity?.isBound!=='function') {
-      store.failPending(id);
+      store.failPending(id, { eligibilityGeneration });
       return 'automatic_unavailable';
     }
     let bound;
     try {
       bound = await runWithTimeout(() => identity.isBound(request), identityTimeoutMs);
     } catch {
-      store.failPending(id);
+      store.failPending(id, { eligibilityGeneration });
       return 'unavailable';
     }
     if(bound===false) {
-      store.reject(id, { allowPendingEligibility: true });
+      store.reject(id, { allowPendingEligibility: true, eligibilityGeneration });
       return 'identity_required';
     }
     if(bound!==true) {
-      store.failPending(id);
+      store.failPending(id, { eligibilityGeneration });
       return 'unavailable';
     }
-    if(request.eligibilityMode==='configured' &&
-       currentEligibilityRevision(eligibility, request) !== eligibilityPolicyRevision) {
-      store.reject(id, { allowPendingEligibility: true });
-      return 'policy_changed';
+    if(request.eligibilityMode==='configured') {
+      const currentRev = currentEligibilityRevision(eligibility, request);
+      if(!currentRev) {
+        store.failPending(id, { eligibilityGeneration });
+        return 'eligibility_unavailable';
+      }
+      if(currentRev !== eligibilityPolicyRevision) {
+        store.reject(id, { allowPendingEligibility: true, eligibilityGeneration });
+        return 'policy_changed';
+      }
     }
-    return apply(id, { eligibilityPolicyRevision });
+    return apply(id, { eligibilityPolicyRevision, eligibilityGeneration });
   }
 
   return {
@@ -218,7 +236,7 @@ export function createWorkflow({
           return 'unavailable';
         const check=await evaluateEligibility(id, request, { expectedRevision: row.eligibility_policy_revision });
         if(!check.ok)return 'unavailable';
-        return apply(id, { eligibilityPolicyRevision: check.revision });
+        return apply(id, { eligibilityPolicyRevision: check.revision, eligibilityGeneration: check.generation });
       }
       return apply(id);
     },

@@ -41,10 +41,18 @@ function contentType(req, expected) {
   return req.headers['content-type']?.split(';')[0].trim().toLowerCase() === expected;
 }
 
-// Separate servers. Deployment must bind distinct loopback listeners and trust
-// only the qualified local Serve proxy for identity. No production entrypoint.
+// Separate servers. Private review server requires Unix domain socket transport by default
+// and trusts only the qualified local Serve proxy for identity. No production entrypoint.
 export function createRequestServers(options) {
-  const {store, validate, ownerLogin, now = Date.now} = options;
+  const {
+    store,
+    validate,
+    ownerLogin,
+    now = Date.now,
+    allowInsecureLoopbackTcpForTests = false,
+  } = options;
+  if (allowInsecureLoopbackTcpForTests === true && process.env.NODE_ENV === 'production')
+    throw new Error('Insecure loopback TCP private transport is not allowed in production.');
   const siteOrigin = httpsOrigin(options.siteOrigin);
   const adminOrigin = httpsOrigin(options.adminOrigin);
   if (siteOrigin === adminOrigin || typeof ownerLogin !== 'string' || !ownerLogin.trim())
@@ -128,7 +136,11 @@ export function createRequestServers(options) {
   });
   const privateServer = server(async(req,res)=>{
     const isUnixSocket = typeof privateServer.address() === 'string';
-    const trustedTransport = isUnixSocket ? req.socket.remoteAddress === undefined : req.socket.remoteAddress === '127.0.0.1';
+    const trustedTransport = isUnixSocket
+      ? req.socket.remoteAddress === undefined
+      : allowInsecureLoopbackTcpForTests === true &&
+        process.env.NODE_ENV !== 'production' &&
+        req.socket.remoteAddress === '127.0.0.1';
     if (!trustedTransport || req.headers['tailscale-user-login'] !== ownerLogin)
       return respond(res,403,{error:'Administrator access required.'});
     const privateUrl = new URL(req.url ?? '/', adminOrigin);

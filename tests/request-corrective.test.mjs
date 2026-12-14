@@ -1,12 +1,67 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { RequestStore } from '../service/request-store.mjs';
 import { createWorkflow } from '../service/request-workflow.mjs';
+import { createRequestServers } from '../service/http.mjs';
 import { createRequestService } from '../service/request-service.mjs';
 import { validateRequest } from '../.test-build/request-policy.js';
+
+const workerPath = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'service-worker.mjs');
+
+function requestUnix(socketPath, path, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ socketPath, path, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          status: res.statusCode,
+          headers: { get: (name) => res.headers[name.toLowerCase()] ?? null },
+          text: async () => raw,
+          json: async () => JSON.parse(raw),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (body !== null && body !== undefined) req.write(String(body));
+    req.end();
+  });
+}
+
+function spawnWorker(t) {
+  const child = fork(workerPath, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+    }
+  });
+  const sendAndWait = (payload) => new Promise((resolve, reject) => {
+    const onMessage = (msg) => {
+      cleanup();
+      resolve(msg);
+    };
+    const onExit = (code, signal) => {
+      cleanup();
+      reject(new Error(`Worker exited unexpectedly (code=${code}, signal=${signal})`));
+    };
+    const cleanup = () => {
+      child.off('message', onMessage);
+      child.off('exit', onExit);
+    };
+    child.once('message', onMessage);
+    child.once('exit', onExit);
+    child.send(payload);
+  });
+  return { child, sendAndWait };
+}
 
 const siteOrigin = 'https://site.example.test';
 const adminOrigin = 'https://admin.example.test';
@@ -114,7 +169,7 @@ test('F01: unresolved eligibility is excluded from queue and cannot be approved;
 
   // Attempting approval or direct claim while eligibility is unresolved must fail closed
   assert.equal(await workflow.approve(row.id), 'unavailable');
-  assert.equal(store.claim(row.id, { eligibilityPolicyRevision: 'rev-1' }), null);
+  assert.equal(store.claim(row.id, { eligibilityPolicyRevision: 'rev-1', eligibilityGeneration: row.eligibility_generation }), null);
   assert.equal(addCalls.length, 0);
 
   // Resolve eligibility as false
@@ -225,7 +280,7 @@ test('F01: policy revision change after successful eligibility invalidates stale
   revision = 'rev-2';
 
   // Atomic claim with new revision must reject stale rev-1 row
-  assert.equal(store.claim(item.id, { eligibilityPolicyRevision: 'rev-2' }), null);
+  assert.equal(store.claim(item.id, { eligibilityPolicyRevision: 'rev-2', eligibilityGeneration: item.eligibility_generation }), null);
 
   // Workflow approve must invalidate the stale approval decision without mutating
   assert.equal(await workflow.approve(item.id), 'unavailable');
@@ -355,9 +410,414 @@ test('F01: manual_review workflow remains functional without configured eligibil
   assert.equal(members.has('ManualUser01'), true);
 });
 
+test('F01: concurrent evaluations returning true then false never authorize mutation', async (t) => {
+  const gates = [];
+  let initialDone = false;
+  const { store, workflow, addCalls, members } = makeWorkflow(t, {
+    eligibility: {
+      policyRevision: 'rev-1',
+      async isEligible() {
+        if (!initialDone) {
+          initialDone = true;
+          return true;
+        }
+        const gate = deferred();
+        gates.push(gate);
+        return gate.promise;
+      },
+    },
+  });
+
+  await workflow.submit({
+    realmId: configuredRealm.id,
+    edition: 'Java',
+    username: 'TrueFalse01',
+    reason: 'Concurrent true then false',
+  });
+  const item = store.listReviewable().items[0];
+
+  const p1 = workflow.approve(item.id);
+  const p2 = workflow.approve(item.id);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(gates.length, 2);
+
+  // Earlier evaluation resolves true while newer evaluation is still pending
+  gates[0].resolve(true);
+  assert.equal(await p1, 'unavailable');
+  assert.equal(addCalls.length, 0);
+  assert.equal(members.size, 0);
+
+  // Newer evaluation resolves false
+  gates[1].resolve(false);
+  assert.equal(await p2, 'unavailable');
+  assert.equal(addCalls.length, 0);
+  assert.equal(members.size, 0);
+  assert.equal(store.get(item.id).state, 'rejected');
+  assert.equal(store.get(item.id).eligibility_status, 'ineligible');
+});
+
+test('F01: concurrent evaluations returning false then true allow only latest authorized evaluation', async (t) => {
+  const gates = [];
+  let initialDone = false;
+  const { store, workflow, addCalls, members } = makeWorkflow(t, {
+    eligibility: {
+      policyRevision: 'rev-1',
+      async isEligible() {
+        if (!initialDone) {
+          initialDone = true;
+          return true;
+        }
+        const gate = deferred();
+        gates.push(gate);
+        return gate.promise;
+      },
+    },
+  });
+
+  await workflow.submit({
+    realmId: configuredRealm.id,
+    edition: 'Java',
+    username: 'FalseTrue01',
+    reason: 'Concurrent false then true',
+  });
+  const item = store.listReviewable().items[0];
+
+  const p1 = workflow.approve(item.id);
+  const p2 = workflow.approve(item.id);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(gates.length, 2);
+
+  // Earlier superseded evaluation resolves false — must not corrupt or reject newer evaluation
+  gates[0].resolve(false);
+  assert.equal(await p1, 'unavailable');
+  assert.equal(store.get(item.id).state, 'pending');
+  assert.equal(addCalls.length, 0);
+
+  // Latest evaluation resolves true — authorizes exactly one mutation
+  gates[1].resolve(true);
+  assert.equal(await p2, 'applied');
+  assert.equal(addCalls.length, 1);
+  assert.equal(members.has('FalseTrue01'), true);
+  assert.equal(store.get(item.id).state, 'applied');
+});
+
+test('F01: latest evaluation timing out while earlier evaluation returns true fails closed with zero mutations', async (t) => {
+  const gates = [];
+  let initialDone = false;
+  const { store, workflow, addCalls, members } = makeWorkflow(t, {
+    eligibilityTimeoutMs: 40,
+    eligibility: {
+      policyRevision: 'rev-1',
+      async isEligible() {
+        if (!initialDone) {
+          initialDone = true;
+          return true;
+        }
+        const gate = deferred();
+        gates.push(gate);
+        return gate.promise;
+      },
+    },
+  });
+
+  await workflow.submit({
+    realmId: configuredRealm.id,
+    edition: 'Java',
+    username: 'TimeoutRace01',
+    reason: 'Latest times out while earlier returns true',
+  });
+  const item = store.listReviewable().items[0];
+
+  const p1 = workflow.approve(item.id);
+  const p2 = workflow.approve(item.id);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(gates.length, 2);
+
+  // Earlier evaluation returns true immediately, but is superseded by p2
+  gates[0].resolve(true);
+  assert.equal(await p1, 'unavailable');
+  assert.equal(addCalls.length, 0);
+  assert.equal(members.size, 0);
+
+  // Latest evaluation never resolves and times out
+  assert.equal(await p2, 'unavailable');
+  assert.equal(addCalls.length, 0);
+  assert.equal(members.size, 0);
+  assert.equal(store.get(item.id).state, 'failed');
+  assert.equal(store.get(item.id).eligibility_status, 'failed');
+});
+
+test('F01: superseded evaluation cannot record eligibility or authorize claim at store boundary', (t) => {
+  const { store } = makeWorkflow(t, {
+    eligibility: { policyRevision: 'rev-1', async isEligible() { return true; } },
+  });
+  const created = store.submit({
+    realmId: configuredRealm.id,
+    edition: 'Java',
+    username: 'FenceUser01',
+    reason: 'Generation fencing',
+  });
+  assert.equal(created.result, 'created');
+
+  const gen1 = store.beginEligibilityEvaluation(created.id);
+  const gen2 = store.beginEligibilityEvaluation(created.id);
+  assert.equal(gen1, 1);
+  assert.equal(gen2, 2);
+
+  // Superseded generation cannot record eligibility
+  assert.equal(store.recordEligibility(created.id, 'eligible', 'rev-1', { generation: gen1 }), false);
+  assert.equal(store.get(created.id).eligibility_status, 'pending');
+  assert.equal(store.claim(created.id, { eligibilityPolicyRevision: 'rev-1', eligibilityGeneration: gen1 }), null);
+
+  // Current generation records eligibility, but stale generation still cannot claim
+  assert.equal(store.recordEligibility(created.id, 'eligible', 'rev-1', { generation: gen2 }), true);
+  assert.equal(store.claim(created.id, { eligibilityPolicyRevision: 'rev-1', eligibilityGeneration: gen1 }), null);
+  assert.equal(store.claim(created.id, { eligibilityPolicyRevision: 'rev-1' }), null);
+
+  // Matching generation and revision claims once
+  const claimed = store.claim(created.id, { eligibilityPolicyRevision: 'rev-1', eligibilityGeneration: gen2 });
+  assert.ok(claimed);
+  assert.equal(store.get(created.id).state, 'applying');
+});
+
+test('F01: policy revision missing, blank, or changed during evaluation fails closed', async (t) => {
+  // Missing policyRevision (no implicit default fallback)
+  {
+    const { store, workflow, addCalls } = makeWorkflow(t, {
+      eligibility: { async isEligible() { return true; } },
+    });
+    const res = await workflow.submit({
+      realmId: configuredRealm.id,
+      edition: 'Java',
+      username: 'NoRevUser01',
+      reason: 'Missing revision',
+    });
+    assert.deepEqual(res, { status: 'eligibility_unavailable' });
+    assert.equal(store.listReviewable().items.length, 0);
+    assert.equal(addCalls.length, 0);
+  }
+
+  // Blank policyRevision
+  {
+    const { store, workflow, addCalls } = makeWorkflow(t, {
+      eligibility: { policyRevision: '   ', async isEligible() { return true; } },
+    });
+    const res = await workflow.submit({
+      realmId: configuredRealm.id,
+      edition: 'Java',
+      username: 'BlankRev01',
+      reason: 'Blank revision',
+    });
+    assert.deepEqual(res, { status: 'eligibility_unavailable' });
+    assert.equal(store.listReviewable().items.length, 0);
+    assert.equal(addCalls.length, 0);
+  }
+
+  // Policy revision changed mid-evaluation while isEligible is pending
+  {
+    let revision = 'rev-1';
+    const gate = deferred();
+    const { store, workflow, addCalls, members } = makeWorkflow(t, {
+      eligibility: {
+        policyRevision: () => revision,
+        async isEligible() { return gate.promise; },
+      },
+    });
+    const submitPromise = workflow.submit({
+      realmId: configuredRealm.id,
+      edition: 'Java',
+      username: 'MidChange01',
+      reason: 'Changed during evaluation',
+    });
+    await new Promise((r) => setImmediate(r));
+    revision = 'rev-2';
+    gate.resolve(true);
+
+    const res = await submitPromise;
+    assert.deepEqual(res, { status: 'policy_changed' });
+    const row = store.db.prepare('SELECT * FROM requests WHERE username = ?').get('MidChange01');
+    assert.equal(row.state, 'rejected');
+    assert.equal(addCalls.length, 0);
+    assert.equal(members.size, 0);
+  }
+
+  // Policy revision becomes blank mid-evaluation during approve
+  {
+    let revision = 'rev-1';
+    let first = true;
+    const gate = deferred();
+    const { store, workflow, addCalls, members } = makeWorkflow(t, {
+      eligibility: {
+        policyRevision: () => revision,
+        async isEligible() {
+          if (first) {
+            first = false;
+            return true;
+          }
+          return gate.promise;
+        },
+      },
+    });
+    await workflow.submit({
+      realmId: configuredRealm.id,
+      edition: 'Java',
+      username: 'MidBlank01',
+      reason: 'Blank during approve',
+    });
+    const item = store.listReviewable().items[0];
+    const approvePromise = workflow.approve(item.id);
+    await new Promise((r) => setImmediate(r));
+    revision = '   ';
+    gate.resolve(true);
+
+    assert.equal(await approvePromise, 'unavailable');
+    assert.equal(store.get(item.id).state, 'failed');
+    assert.equal(addCalls.length, 0);
+    assert.equal(members.size, 0);
+  }
+});
+
+test('F02: private transport requires explicit Unix domain socket and blocks accidental loopback TCP', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'realms-f02-'));
+  const dbPath = join(dir, 'requests.sqlite');
+  const adminSocket = join(dir, 'admin.sock');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validate = (input) => validateRequest(input, [manualRealm]);
+  const baseOptions = {
+    dbPath,
+    validate,
+    siteOrigin,
+    adminOrigin,
+    ownerLogin,
+    ownerRecipient: ownerLogin,
+    mail: { async send() { return true; } },
+    membership: { async hasMember() { return false; }, async addMember() {} },
+  };
+
+  // Omitting privateListen must fail closed (no implicit loopback TCP default)
+  assert.throws(() => createRequestService(baseOptions), /Unix domain socket/i);
+
+  // Passing loopback TCP without explicit test opt-in must fail closed
+  assert.throws(
+    () => createRequestService({ ...baseOptions, privateListen: { host: '127.0.0.1', port: 0 } }),
+    /Unix domain socket/i,
+  );
+
+  // Overly permissive Unix socket mode must be rejected
+  assert.throws(
+    () => createRequestService({ ...baseOptions, privateListen: { path: adminSocket, mode: 0o644 } }),
+    /restrict access to the owner/i,
+  );
+
+  // Production environment cannot opt into insecure loopback TCP
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    assert.throws(
+      () => createRequestService({
+        ...baseOptions,
+        privateListen: { host: '127.0.0.1', port: 0 },
+        allowInsecureLoopbackTcpForTests: true,
+      }),
+      /not allowed in production/i,
+    );
+    assert.throws(
+      () => createRequestServers({
+        ...baseOptions,
+        store: new RequestStore(':memory:', validate),
+        allowInsecureLoopbackTcpForTests: true,
+      }),
+      /not allowed in production/i,
+    );
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
+
+  // Direct createRequestServers rejects loopback TCP requests without explicit opt-in
+  {
+    const memStore = new RequestStore(':memory:', validate);
+    const { privateServer } = createRequestServers({ ...baseOptions, store: memStore });
+    privateServer.listen(0, '127.0.0.1');
+    await once(privateServer, 'listening');
+    t.after(async () => {
+      await new Promise((res) => privateServer.close(res));
+      memStore.close();
+    });
+    const res = await fetch('http://127.0.0.1:' + privateServer.address().port + '/', {
+      headers: { 'tailscale-user-login': ownerLogin },
+    });
+    assert.equal(res.status, 403);
+  }
+
+  // Production Unix socket transport enforces 0600 permissions and all admin safeguards
+  const service = createRequestService({
+    ...baseOptions,
+    privateListen: adminSocket,
+  });
+  const started = await service.start();
+  t.after(() => service.stop());
+
+  assert.equal(started.privateServer.address(), adminSocket);
+  assert.equal(statSync(adminSocket).mode & 0o777, 0o600);
+
+  const created = started.store.submit({
+    realmId: manualRealm.id,
+    edition: 'Java',
+    username: 'UnixAdmin01',
+    reason: 'Unix transport check',
+  });
+  assert.equal(created.result, 'created');
+
+  // Unauthenticated identity rejected
+  assert.equal((await requestUnix(adminSocket, '/requests/' + created.id, {
+    headers: { 'tailscale-user-login': 'intruder@example.test' },
+  })).status, 403);
+
+  // Authenticated GET succeeds and returns CSRF form
+  const detailRes = await requestUnix(adminSocket, '/requests/' + created.id, {
+    headers: { 'tailscale-user-login': ownerLogin },
+  });
+  assert.equal(detailRes.status, 200);
+  const detailHtml = await detailRes.text();
+  const csrfMatch = detailHtml.match(new RegExp('action="/requests/' + created.id + '/reject"><input type="hidden" name="csrf" value="([^"]+)"'));
+  assert.ok(csrfMatch);
+
+  // Wrong Origin rejected
+  assert.equal((await requestUnix(adminSocket, '/requests/' + created.id + '/reject', {
+    method: 'POST',
+    headers: {
+      origin: 'https://evil.example.test',
+      'tailscale-user-login': ownerLogin,
+      'content-type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({ csrf: csrfMatch[1] }).toString(),
+  })).status, 403);
+
+  // GET to action rejected
+  assert.equal((await requestUnix(adminSocket, '/requests/' + created.id + '/reject', {
+    headers: { 'tailscale-user-login': ownerLogin },
+  })).status, 405);
+
+  // Valid POST with exact Origin and CSRF succeeds
+  const postRes = await requestUnix(adminSocket, '/requests/' + created.id + '/reject', {
+    method: 'POST',
+    headers: {
+      origin: adminOrigin,
+      'tailscale-user-login': ownerLogin,
+      'content-type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({ csrf: csrfMatch[1] }).toString(),
+  });
+  assert.equal(postRes.status, 200);
+  assert.equal(started.store.get(created.id).state, 'rejected');
+});
+
 test('F03: exclusive startup lifecycle recovers interrupted applying rows before listeners accept traffic and reconciles without replay', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'realms-lifecycle-'));
   const dbPath = join(dir, 'requests.sqlite');
+  const adminSocket = join(dir, 'admin.sock');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const validate = (input) => validateRequest(input, [manualRealm]);
@@ -371,6 +831,7 @@ test('F03: exclusive startup lifecycle recovers interrupted applying rows before
     adminOrigin,
     ownerLogin,
     ownerRecipient: ownerLogin,
+    privateListen: adminSocket,
     mail: { async send() { return true; } },
     membership: {
       async hasMember(target) { return members.has(target.username); },
@@ -398,7 +859,7 @@ test('F03: exclusive startup lifecycle recovers interrupted applying rows before
   assert.ok(claimed);
   assert.equal(started1.store.get(created.id).state, 'applying');
 
-  // 2-3. Simulate process interruption while request is still 'applying' (close without finishing)
+  // 2-3. Stop service instance 1 while request is still 'applying'
   await service1.stop();
 
   // 4-5. Start service instance 2 and verify recovery runs BEFORE either listener accepts requests
@@ -408,7 +869,6 @@ test('F03: exclusive startup lifecycle recovers interrupted applying rows before
     ...serviceOptions,
     onRecovered(count) {
       recoveryEvents.push(count);
-      // Listeners are created & bound only after onRecovered returns
       listenerStateAtRecovery = 'before_listen';
     },
   });
@@ -419,10 +879,9 @@ test('F03: exclusive startup lifecycle recovers interrupted applying rows before
   assert.equal(listenerStateAtRecovery, 'before_listen');
   assert.equal(started2.recoveredCount, 1);
 
-  // 6. Verify the interrupted request is now 'uncertain' and visible in the private review queue
+  // 6. Verify the interrupted request is now 'uncertain' and visible over Unix socket private review
   assert.equal(started2.store.get(created.id).state, 'uncertain');
-  const privBase = 'http://127.0.0.1:' + started2.privateServer.address().port;
-  const detailRes = await fetch(privBase + '/requests/' + created.id, {
+  const detailRes = await requestUnix(adminSocket, '/requests/' + created.id, {
     headers: { 'tailscale-user-login': ownerLogin },
   });
   assert.equal(detailRes.status, 200);
@@ -432,36 +891,192 @@ test('F03: exclusive startup lifecycle recovers interrupted applying rows before
   assert.ok(csrfMatch, 'uncertain request should expose reconcile form');
 
   // 7. Reconcile read-only without replaying addMember
-  // First reconcile while membership is absent -> remains uncertain, 0 addMember calls
-  const rec1 = await fetch(privBase + '/requests/' + created.id + '/reconcile', {
+  const rec1 = await requestUnix(adminSocket, '/requests/' + created.id + '/reconcile', {
     method: 'POST',
     headers: {
       origin: adminOrigin,
       'tailscale-user-login': ownerLogin,
       'content-type': 'application/x-www-form-urlencoded',
     },
-    body: new URLSearchParams({ csrf: csrfMatch[1] }),
+    body: new URLSearchParams({ csrf: csrfMatch[1] }).toString(),
   });
   assert.equal(rec1.status, 200);
   assert.equal(started2.store.get(created.id).state, 'uncertain');
   assert.equal(addCalls.length, 0);
 
-  // Now simulate membership actually present on server -> reconcile confirms 'applied' with 0 addMember replays
   members.add('CrashUser01');
-  const detailHtml2 = await (await fetch(privBase + '/requests/' + created.id, {
+  const detailHtml2 = await (await requestUnix(adminSocket, '/requests/' + created.id, {
     headers: { 'tailscale-user-login': ownerLogin },
   })).text();
   const csrfMatch2 = detailHtml2.match(new RegExp('action="/requests/' + created.id + '/reconcile"><input type="hidden" name="csrf" value="([^"]+)"'));
-  const rec2 = await fetch(privBase + '/requests/' + created.id + '/reconcile', {
+  const rec2 = await requestUnix(adminSocket, '/requests/' + created.id + '/reconcile', {
     method: 'POST',
     headers: {
       origin: adminOrigin,
       'tailscale-user-login': ownerLogin,
       'content-type': 'application/x-www-form-urlencoded',
     },
-    body: new URLSearchParams({ csrf: csrfMatch2[1] }),
+    body: new URLSearchParams({ csrf: csrfMatch2[1] }).toString(),
   });
   assert.equal(rec2.status, 200);
   assert.equal(started2.store.get(created.id).state, 'applied');
   assert.equal(addCalls.length, 0);
+});
+
+test('F03 subprocess: abrupt SIGKILL releases kernel ownership, replacement recovers before listening and reconciles without replay', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'realms-subproc-crash-'));
+  const dbPath = join(dir, 'requests.sqlite');
+  const adminSocket = join(dir, 'admin.sock');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Spawn separate Node.js service process
+  const proc1 = spawnWorker(t);
+  const started1 = await proc1.sendAndWait({ type: 'start', dbPath, privateSocket: adminSocket });
+  assert.equal(started1.type, 'started');
+  assert.equal(started1.recoveredCount, 0);
+
+  // 2. Persist an operation in 'applying'
+  const persisted = await proc1.sendAndWait({ type: 'persist_applying', username: 'SigkillUser01' });
+  assert.equal(persisted.type, 'persisted_applying');
+  assert.equal(persisted.state, 'applying');
+
+  // 3. Terminate the process abruptly without graceful cleanup (SIGKILL)
+  const exitPromise = once(proc1.child, 'exit');
+  proc1.child.kill('SIGKILL');
+  const [exitCode, exitSignal] = await exitPromise;
+  assert.equal(exitCode, null);
+  assert.equal(exitSignal, 'SIGKILL');
+
+  // 4. Start a replacement process against the same database and socket path
+  const proc2 = spawnWorker(t);
+  const started2 = await proc2.sendAndWait({ type: 'start', dbPath, privateSocket: adminSocket });
+  assert.equal(started2.type, 'started');
+
+  // 5. Verify recovery to 'uncertain' ran before listeners accepted requests
+  assert.equal(started2.listeningBeforeStart, false);
+  assert.equal(started2.listeningAfterStart, true);
+  assert.equal(started2.recoveredCount, 1);
+  assert.deepEqual(started2.events, [{ event: 'recovered', count: 1 }]);
+
+  const stateBefore = await proc2.sendAndWait({ type: 'get_state', id: persisted.id });
+  assert.equal(stateBefore.row.state, 'uncertain');
+  assert.equal(stateBefore.addCallsCount, 0);
+
+  // 6. Verify read-only reconciliation over Unix socket without replaying addMember()
+  const detail1 = await requestUnix(adminSocket, '/requests/' + persisted.id, {
+    headers: { 'tailscale-user-login': ownerLogin },
+  });
+  assert.equal(detail1.status, 200);
+  const html1 = await detail1.text();
+  const csrf1 = html1.match(new RegExp('action="/requests/' + persisted.id + '/reconcile"><input type="hidden" name="csrf" value="([^"]+)"'));
+  assert.ok(csrf1);
+
+  const rec1 = await requestUnix(adminSocket, '/requests/' + persisted.id + '/reconcile', {
+    method: 'POST',
+    headers: {
+      origin: adminOrigin,
+      'tailscale-user-login': ownerLogin,
+      'content-type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({ csrf: csrf1[1] }).toString(),
+  });
+  assert.equal(rec1.status, 200);
+  const stateMid = await proc2.sendAndWait({ type: 'get_state', id: persisted.id });
+  assert.equal(stateMid.row.state, 'uncertain');
+  assert.equal(stateMid.addCallsCount, 0);
+
+  // Simulate membership present on game server and reconcile again
+  await proc2.sendAndWait({ type: 'add_member_external', username: 'SigkillUser01' });
+  const html2 = await (await requestUnix(adminSocket, '/requests/' + persisted.id, {
+    headers: { 'tailscale-user-login': ownerLogin },
+  })).text();
+  const csrf2 = html2.match(new RegExp('action="/requests/' + persisted.id + '/reconcile"><input type="hidden" name="csrf" value="([^"]+)"'));
+  const rec2 = await requestUnix(adminSocket, '/requests/' + persisted.id + '/reconcile', {
+    method: 'POST',
+    headers: {
+      origin: adminOrigin,
+      'tailscale-user-login': ownerLogin,
+      'content-type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({ csrf: csrf2[1] }).toString(),
+  });
+  assert.equal(rec2.status, 200);
+  const stateAfter = await proc2.sendAndWait({ type: 'get_state', id: persisted.id });
+  assert.equal(stateAfter.row.state, 'applied');
+  assert.equal(stateAfter.addCallsCount, 0);
+
+  // Clean stop releases ownership
+  const stopped2 = await proc2.sendAndWait({ type: 'stop' });
+  assert.equal(stopped2.type, 'stopped');
+  await once(proc2.child, 'exit');
+
+  // Ownership can be reacquired after termination
+  const proc3 = spawnWorker(t);
+  const started3 = await proc3.sendAndWait({ type: 'start', dbPath, privateSocket: adminSocket });
+  assert.equal(started3.type, 'started');
+  assert.equal(started3.recoveredCount, 0);
+  await proc3.sendAndWait({ type: 'stop' });
+  await once(proc3.child, 'exit');
+});
+
+test('F03 subprocess: competing processes racing simultaneously yield exactly one owner and losers never release owner lock', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'realms-subproc-race-'));
+  const dbPath = join(dir, 'requests.sqlite');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const contenders = Array.from({ length: 4 }, (_, index) => ({
+    worker: spawnWorker(t),
+    socket: join(dir, `admin-${index}.sock`),
+  }));
+
+  const results = await Promise.all(
+    contenders.map(({ worker, socket }) =>
+      worker.sendAndWait({ type: 'start', dbPath, privateSocket: socket })
+    ),
+  );
+
+  const winners = results.filter((r) => r.type === 'started');
+  const losers = results.filter((r) => r.type === 'error');
+  assert.equal(winners.length, 1);
+  assert.equal(losers.length, 3);
+  for (const loser of losers) {
+    assert.match(loser.message, /database lock is already held/i);
+  }
+
+  // Wait for all losing processes to exit and confirm their exit did NOT release the winner's lock
+  const winnerIndex = results.findIndex((r) => r.type === 'started');
+  await Promise.all(
+    contenders
+      .filter((_, i) => i !== winnerIndex)
+      .map(({ worker }) =>
+        worker.child.exitCode !== null ? Promise.resolve() : once(worker.child, 'exit')
+      ),
+  );
+
+  // Another process still cannot acquire ownership while winner is alive
+  const challenger = spawnWorker(t);
+  const challengerResult = await challenger.sendAndWait({
+    type: 'start',
+    dbPath,
+    privateSocket: join(dir, 'admin-challenger.sock'),
+  });
+  assert.equal(challengerResult.type, 'error');
+  assert.match(challengerResult.message, /database lock is already held/i);
+  if (challenger.child.exitCode === null) await once(challenger.child, 'exit');
+
+  // Terminate the winning process abruptly and prove ownership is released and reacquired
+  const winner = contenders[winnerIndex].worker;
+  const winnerExit = once(winner.child, 'exit');
+  winner.child.kill('SIGKILL');
+  await winnerExit;
+
+  const successor = spawnWorker(t);
+  const successorResult = await successor.sendAndWait({
+    type: 'start',
+    dbPath,
+    privateSocket: join(dir, 'admin-successor.sock'),
+  });
+  assert.equal(successorResult.type, 'started');
+  await successor.sendAndWait({ type: 'stop' });
+  await once(successor.child, 'exit');
 });

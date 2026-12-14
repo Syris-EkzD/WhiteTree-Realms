@@ -43,7 +43,8 @@ export class RequestStore {
         "eligibility_mode TEXT NOT NULL DEFAULT 'manual_review' CHECK (eligibility_mode IN ('manual_review','configured')),",
         "eligibility_status TEXT NOT NULL DEFAULT 'not_required' CHECK (eligibility_status IN ('not_required','pending','eligible','ineligible','failed')),",
         'eligibility_checked_at INTEGER,',
-        'eligibility_policy_revision TEXT',
+        'eligibility_policy_revision TEXT,',
+        'eligibility_generation INTEGER NOT NULL DEFAULT 0',
         ');',
         'CREATE INDEX IF NOT EXISTS request_identity ON requests(realm_id, edition, username_key);',
         'CREATE INDEX IF NOT EXISTS request_created ON requests(created_at);',
@@ -65,6 +66,7 @@ export class RequestStore {
         ['eligibility_status',"TEXT NOT NULL DEFAULT 'not_required' CHECK (eligibility_status IN ('not_required','pending','eligible','ineligible','failed'))"],
         ['eligibility_checked_at','INTEGER'],
         ['eligibility_policy_revision','TEXT'],
+        ['eligibility_generation','INTEGER NOT NULL DEFAULT 0'],
       ];
       for (const [name,definition] of optionalColumns) {
         if (!columns.some(column => column.name === name))
@@ -186,29 +188,53 @@ export class RequestStore {
       .run(state, id).changes === 1;
   }
 
-  recordEligibility(id, status, policyRevision = null) {
-    if (!['eligible','ineligible','failed'].includes(status))
-      throw new Error('Invalid eligibility outcome.');
-    if (status === 'eligible' && (typeof policyRevision !== 'string' || !policyRevision.trim()))
-      throw new Error('Eligibility policy revision is required.');
+  beginEligibilityEvaluation(id) {
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
       this.pruneTerminal(now);
       const row = this.get(id);
       if (!row || row.state !== 'pending' || row.eligibility_mode !== 'configured' ||
+          (row.email_verification_required === 1 && row.email_verified_at === null)) return null;
+      const nextGeneration = row.eligibility_generation + 1;
+      const changed = this.db.prepare(
+        "UPDATE requests SET eligibility_generation = ? WHERE id = ? AND state = 'pending' " +
+        "AND eligibility_mode = 'configured' AND eligibility_generation = ? " +
+        "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)"
+      ).run(nextGeneration, id, row.eligibility_generation).changes;
+      return changed === 1 ? nextGeneration : null;
+    });
+  }
+
+  recordEligibility(id, status, policyRevision = null, { generation = null } = {}) {
+    if (!['eligible','ineligible','failed'].includes(status))
+      throw new Error('Invalid eligibility outcome.');
+    if (!Number.isSafeInteger(generation) || generation <= 0)
+      throw new Error('Eligibility evaluation generation is required.');
+    if (status === 'eligible' && (typeof policyRevision !== 'string' || !policyRevision.trim()))
+      throw new Error('Eligibility policy revision is required.');
+    const normalizedRevision = typeof policyRevision === 'string' && policyRevision.trim()
+      ? policyRevision.trim()
+      : null;
+    return this.transaction(() => {
+      const now = this.now();
+      this.expire(now);
+      this.pruneTerminal(now);
+      const row = this.get(id);
+      if (!row || row.state !== 'pending' || row.eligibility_mode !== 'configured' ||
+          row.eligibility_generation !== generation ||
           (row.email_verification_required === 1 && row.email_verified_at === null)) return false;
       const nextState = status === 'eligible' ? 'pending' : status === 'ineligible' ? 'rejected' : 'failed';
       const finishedAt = nextState === 'pending' ? null : now;
       return this.db.prepare(
         "UPDATE requests SET eligibility_status = ?, eligibility_checked_at = ?, eligibility_policy_revision = ?, " +
         "state = ?, finished_at = ? WHERE id = ? AND state = 'pending' AND eligibility_mode = 'configured' " +
-        "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)"
-      ).run(status, now, policyRevision ?? null, nextState, finishedAt, id).changes === 1;
+        "AND eligibility_generation = ? AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)"
+      ).run(status, now, normalizedRevision, nextState, finishedAt, id, generation).changes === 1;
     });
   }
 
-  claim(id, { eligibilityPolicyRevision = null } = {}) {
+  claim(id, { eligibilityPolicyRevision = null, eligibilityGeneration = null } = {}) {
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
@@ -226,13 +252,16 @@ export class RequestStore {
       if (row.eligibility_mode === 'configured') {
         if (row.eligibility_status !== 'eligible' || row.eligibility_checked_at === null ||
             typeof eligibilityPolicyRevision !== 'string' || !eligibilityPolicyRevision.trim() ||
-            row.eligibility_policy_revision !== eligibilityPolicyRevision)
+            row.eligibility_policy_revision !== eligibilityPolicyRevision ||
+            !Number.isSafeInteger(eligibilityGeneration) || eligibilityGeneration <= 0 ||
+            row.eligibility_generation !== eligibilityGeneration)
           return null;
         const changed = this.db.prepare(
           "UPDATE requests SET state = 'applying', finished_at = NULL WHERE id = ? AND state = 'pending' " +
           "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL) " +
-          "AND eligibility_mode = 'configured' AND eligibility_status = 'eligible' AND eligibility_policy_revision = ?"
-        ).run(id, eligibilityPolicyRevision).changes;
+          "AND eligibility_mode = 'configured' AND eligibility_status = 'eligible' " +
+          "AND eligibility_policy_revision = ? AND eligibility_generation = ?"
+        ).run(id, eligibilityPolicyRevision, eligibilityGeneration).changes;
         return changed === 1 ? request : null;
       }
       if (row.eligibility_status !== 'not_required') return null;
@@ -245,7 +274,7 @@ export class RequestStore {
     });
   }
 
-  reject(id, { allowPendingEligibility = false } = {}) {
+  reject(id, { allowPendingEligibility = false, eligibilityGeneration = null } = {}) {
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
@@ -255,21 +284,36 @@ export class RequestStore {
           (row.email_verification_required === 1 && row.email_verified_at === null)) return false;
       if (!allowPendingEligibility && row.eligibility_mode === 'configured' && row.eligibility_status !== 'eligible')
         return false;
+      if (eligibilityGeneration !== null) {
+        if (!Number.isSafeInteger(eligibilityGeneration) || eligibilityGeneration <= 0 ||
+            row.eligibility_generation !== eligibilityGeneration)
+          return false;
+      }
       const eligibilityClause = allowPendingEligibility
         ? ''
         : " AND ((eligibility_mode = 'manual_review' AND eligibility_status = 'not_required') OR (eligibility_mode = 'configured' AND eligibility_status = 'eligible'))";
+      const generationClause = eligibilityGeneration !== null ? ' AND eligibility_generation = ?' : '';
+      const params = [now, id];
+      if (eligibilityGeneration !== null) params.push(eligibilityGeneration);
       return this.db.prepare(
         "UPDATE requests SET state = 'rejected', finished_at = ? WHERE id = ? AND state = 'pending' " +
-        "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)" + eligibilityClause
-      ).run(now,id).changes === 1;
+        "AND (email_verification_required = 0 OR email_verified_at IS NOT NULL)" + eligibilityClause + generationClause
+      ).run(...params).changes === 1;
     });
   }
 
-  failPending(id) {
+  failPending(id, { eligibilityGeneration = null } = {}) {
     return this.transaction(() => {
       const now = this.now();
       this.expire(now);
       this.pruneTerminal(now);
+      if (eligibilityGeneration !== null) {
+        if (!Number.isSafeInteger(eligibilityGeneration) || eligibilityGeneration <= 0)
+          return false;
+        return this.db.prepare(
+          "UPDATE requests SET state = 'failed', finished_at = ? WHERE id = ? AND state = 'pending' AND eligibility_generation = ?"
+        ).run(now, id, eligibilityGeneration).changes === 1;
+      }
       return this.db.prepare(
         "UPDATE requests SET state = 'failed', finished_at = ? WHERE id = ? AND state = 'pending'"
       ).run(now, id).changes === 1;
