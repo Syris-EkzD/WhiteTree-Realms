@@ -10,6 +10,12 @@ export interface Realm {
   visible: boolean;
   showConnectionDetails: boolean;
   publicMonitoring: boolean;
+  acceptWhitelistRequests: boolean;
+  accessPolicy: {
+    emailVerification: 'disabled' | 'required';
+    approvalMode: 'manual' | 'automatic';
+    eligibilityMode: 'manual_review' | 'configured';
+  };
 }
 // All registry content is public, even when omitted from the rendered page.
 // Never commit private addresses, credentials or webhooks.
@@ -26,6 +32,8 @@ export const realms: readonly Realm[] = [
     visible: true,
     showConnectionDetails: true,
     publicMonitoring: true,
+    acceptWhitelistRequests: false,
+    accessPolicy: {emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'},
   },
   {
     id: 'arcane-homestead-lite',
@@ -39,6 +47,8 @@ export const realms: readonly Realm[] = [
     visible: true,
     showConnectionDetails: false,
     publicMonitoring: false,
+    acceptWhitelistRequests: true,
+    accessPolicy: {emailVerification:'disabled',approvalMode:'manual',eligibilityMode:'manual_review'},
   },
 ];
 export const discordInvite: string | null = 'https://discord.gg/u3FGYpBet';
@@ -58,6 +68,13 @@ export function validateRegistry(entries: readonly Realm[]): void {
   for (const realm of entries) {
     if (!realm.id || ids.has(realm.id)) throw new Error('Realm IDs must be nonempty and unique.');
     ids.add(realm.id);
+    if (!realm.accessPolicy ||
+        !['disabled','required'].includes(realm.accessPolicy.emailVerification) ||
+        !['manual','automatic'].includes(realm.accessPolicy.approvalMode) ||
+        !['manual_review','configured'].includes(realm.accessPolicy.eligibilityMode) ||
+        (realm.accessPolicy.approvalMode === 'automatic' && realm.accessPolicy.eligibilityMode !== 'configured')) {
+      throw new Error(`Invalid access policy: ${realm.id}`);
+    }
     const javaPublic = realm.visible && realm.editions.includes('Java') &&
       (realm.showConnectionDetails || realm.publicMonitoring);
     const bedrockPublic = showsConnectionDetails(realm) && realm.editions.includes('Bedrock');
