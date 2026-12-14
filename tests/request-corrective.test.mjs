@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -677,6 +677,82 @@ test('F01: policy revision missing, blank, or changed during evaluation fails cl
   }
 });
 
+test('C01: uncertain reconciliation uses the persisted target after admission policy changes', async (t) => {
+  const scenarios = [
+    ['requestability is disabled', (realm) => { realm.acceptWhitelistRequests = false; }],
+    ['realm is hidden and inactive', (realm) => {
+      realm.visible = false;
+      realm.availability = 'inactive';
+    }],
+    ['email verification policy changes', (realm) => {
+      realm.accessPolicy.emailVerification = 'required';
+    }],
+  ];
+
+  for (const [index, [label, changePolicy]] of scenarios.entries()) {
+    const realm = {
+      ...manualRealm,
+      accessPolicy: { ...manualRealm.accessPolicy },
+    };
+    const realms = [realm];
+    const validate = (input) => validateRequest(input, realms);
+    const store = new RequestStore(':memory:', validate);
+    t.after(() => store.close());
+
+    let memberPresent = false;
+    const membershipChecks = [];
+    const addCalls = [];
+    const workflow = createWorkflow({
+      store,
+      validate,
+      ownerRecipient: ownerLogin,
+      adminOrigin,
+      mail: { async send() { return true; } },
+      membership: {
+        async hasMember(target) {
+          membershipChecks.push(target);
+          return memberPresent;
+        },
+        async addMember(target) {
+          addCalls.push(target);
+          throw new Error('Simulated uncertain membership mutation.');
+        },
+      },
+    });
+
+    const username = `ReconPolicy${index}01`;
+    const submitted = await workflow.submit({
+      realmId: realm.id,
+      edition: 'Java',
+      username,
+      reason: 'Persisted-target reconciliation test',
+    });
+    assert.deepEqual(submitted, { status: 'pending_approval' }, label);
+    const item = store.listReviewable().items[0];
+    assert.equal(await workflow.approve(item.id), 'uncertain', label);
+    assert.equal(store.get(item.id).state, 'uncertain', label);
+
+    const checksBeforeReconcile = membershipChecks.length;
+    const mutationsBeforeReconcile = addCalls.length;
+    changePolicy(realm);
+
+    assert.equal(await workflow.reconcile(item.id), 'uncertain', label);
+    assert.equal(membershipChecks.length, checksBeforeReconcile + 1, label);
+    assert.deepEqual(membershipChecks.at(-1), {
+      realmId: realm.id,
+      edition: 'Java',
+      username,
+      reason: 'Persisted-target reconciliation test',
+    }, label);
+    assert.equal(addCalls.length, mutationsBeforeReconcile, label);
+
+    memberPresent = true;
+    assert.equal(await workflow.reconcile(item.id), 'applied', label);
+    assert.equal(store.get(item.id).state, 'applied', label);
+    assert.equal(addCalls.length, mutationsBeforeReconcile, label);
+  }
+});
+
 test('F02: private transport requires explicit Unix domain socket and blocks accidental loopback TCP', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'realms-f02-'));
   const dbPath = join(dir, 'requests.sqlite');
@@ -814,6 +890,63 @@ test('F02: private transport requires explicit Unix domain socket and blocks acc
   assert.equal(started.store.get(created.id).state, 'rejected');
 });
 
+test('C02: a second service cannot replace an existing private Unix socket', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'realms-socket-collision-'));
+  const adminSocket = join(dir, 'admin.sock');
+  const validate = (input) => validateRequest(input, [manualRealm]);
+  const baseOptions = {
+    validate,
+    siteOrigin,
+    adminOrigin,
+    ownerLogin,
+    ownerRecipient: ownerLogin,
+    mail: { async send() { return true; } },
+    membership: { async hasMember() { return false; }, async addMember() {} },
+  };
+  const first = createRequestService({
+    ...baseOptions,
+    dbPath: join(dir, 'first.sqlite'),
+    privateListen: adminSocket,
+  });
+  const second = createRequestService({
+    ...baseOptions,
+    dbPath: join(dir, 'second.sqlite'),
+    privateListen: adminSocket,
+  });
+
+  t.after(async () => {
+    await second.stop();
+    await first.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const started = await first.start();
+  const created = started.store.submit({
+    realmId: manualRealm.id,
+    edition: 'Java',
+    username: 'SocketOwner01',
+    reason: 'Socket collision regression',
+  });
+  assert.equal(created.result, 'created');
+
+  const before = await requestUnix(adminSocket, '/requests/' + created.id, {
+    headers: { 'tailscale-user-login': ownerLogin },
+  });
+  assert.equal(before.status, 200);
+
+  await assert.rejects(
+    () => second.start(),
+    /socket path already exists.*remove a stale socket manually/i,
+  );
+
+  assert.equal(started.privateServer.listening, true);
+  const after = await requestUnix(adminSocket, '/requests/' + created.id, {
+    headers: { 'tailscale-user-login': ownerLogin },
+  });
+  assert.equal(after.status, 200);
+  assert.equal(started.store.get(created.id).state, 'pending');
+});
+
 test('F03: exclusive startup lifecycle recovers interrupted applying rows before listeners accept traffic and reconciles without replay', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'realms-lifecycle-'));
   const dbPath = join(dir, 'requests.sqlite');
@@ -946,6 +1079,10 @@ test('F03 subprocess: abrupt SIGKILL releases kernel ownership, replacement reco
   const [exitCode, exitSignal] = await exitPromise;
   assert.equal(exitCode, null);
   assert.equal(exitSignal, 'SIGKILL');
+
+  // SIGKILL leaves the filesystem socket pathname behind. After confirming the
+  // owning process has exited, perform the explicit operator cleanup.
+  unlinkSync(adminSocket);
 
   // 4. Start a replacement process against the same database and socket path
   const proc2 = spawnWorker(t);
