@@ -248,15 +248,14 @@ export function createWorkflow({
     async reconcile(id) {
       const row=store.get(id);
       if(!row||row.state!=='uncertain')return 'unavailable';
-      const request=validate({
+      // The row was validated before persistence. Reconciliation checks that original
+      // operation target; current public admission policy must not block recovery.
+      const target={
         realmId:row.realm_id,edition:row.edition,username:row.username,reason:row.reason,
-        ...(row.applicant_email?{email:row.applicant_email}:{}),
-      });
+      };
       let confirmed=false;
       try {
-        confirmed=await membership.hasMember({
-          realmId:request.realmId,edition:request.edition,username:request.username,reason:request.reason,
-        })===true;
+        confirmed=await membership.hasMember(target)===true;
       } catch {/* Remain uncertain. */}
       return confirmed&&store.confirmUncertain(id)?'applied':'uncertain';
     },
