@@ -127,7 +127,9 @@ export function createRequestServers(options) {
     return respond(res,202,result);
   });
   const privateServer = server(async(req,res)=>{
-    if (req.socket.remoteAddress !== '127.0.0.1' || req.headers['tailscale-user-login'] !== ownerLogin)
+    const isUnixSocket = typeof privateServer.address() === 'string';
+    const trustedTransport = isUnixSocket ? req.socket.remoteAddress === undefined : req.socket.remoteAddress === '127.0.0.1';
+    if (!trustedTransport || req.headers['tailscale-user-login'] !== ownerLogin)
       return respond(res,403,{error:'Administrator access required.'});
     const privateUrl = new URL(req.url ?? '/', adminOrigin);
     if (req.method === 'GET' && privateUrl.pathname === '/') {
@@ -165,9 +167,13 @@ export function createRequestServers(options) {
       const row = store.get(id);
       if (!row) return page(res,404,'Request not found','');
       const emailVerified = row.email_verification_required === 0 || row.email_verified_at !== null;
-      const pending = row.state==='pending' && row.expires_at>now() && emailVerified && row.approval_mode==='manual';
+      const eligibilityPassed = row.eligibility_mode === 'manual_review'
+        ? row.eligibility_status === 'not_required'
+        : row.eligibility_status === 'eligible';
+      const pending = row.state==='pending' && row.expires_at>now() && emailVerified && eligibilityPassed && row.approval_mode==='manual';
       const state = row.state==='pending' && row.expires_at<=now() ? 'expired' :
-        row.state==='pending' && !emailVerified ? 'awaiting email verification' : row.state;
+        row.state==='pending' && !emailVerified ? 'awaiting email verification' :
+        row.state==='pending' && !eligibilityPassed ? 'awaiting eligibility check' : row.state;
       return page(res,200,'Whitelist request',
         '<dl><dt>World</dt><dd>'+escape(row.realm_id)+'</dd><dt>Edition</dt><dd>'+escape(row.edition)+
         '</dd><dt>Username</dt><dd>'+escape(row.username)+'</dd><dt>Reason</dt><dd>'+escape(row.reason)+

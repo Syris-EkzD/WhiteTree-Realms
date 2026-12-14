@@ -50,4 +50,34 @@ The owner approved independent per-realm settings for applicant email verificati
 
 **CI evidence:** Use the latest successful workflow run attached to the exact current PR head. The independent reviewer must verify that the CI synthetic merge contains the exact reviewed candidate; do not reuse an earlier candidate's receipt.
 
-**Not yet qualified:** independent cumulative review; actual browser form journey; SMTP provider delivery and secret provisioning; private Tailscale Serve identity forwarding; AMP membership adapter and live whitelist confirmation; MixAuth/game identity binding; runtime deployment. The API origin is still unconfigured in the static frontend, and no production entrypoint is present. PR #5 remains draft. No merge, deployment, live email, AMP or Minecraft operations have occurred.
+**Not yet qualified:** independent cumulative review; actual browser form journey; SMTP provider delivery and secret provisioning; private Tailscale Serve Unix-socket proxy deployment and ACLs; AMP membership adapter and live whitelist confirmation; MixAuth/game identity binding; runtime deployment. The API origin is still unconfigured in the static frontend, and no production entrypoint is present. PR #5 remains draft. No merge, deployment, live email, AMP or Minecraft operations have occurred.
+
+## M4 corrective updates (F01–F04)
+
+### F01 — Eligibility authorization gate
+Configured eligibility outcomes are now persisted explicitly (`eligibility_status`, `eligibility_checked_at`, `eligibility_policy_revision`) in SQLite. Newly submitted `configured` requests start as `eligibility_status = 'pending'` and are excluded from `listReviewable()`, private detail approval controls, and `store.claim()` until eligibility succeeds. Administrator approval independently revalidates configured eligibility, fails closed on missing adapters, errors, timeouts, or non-boolean results, and rejects stale approval decisions when the server-side eligibility policy revision changes. `store.claim()` atomically enforces both `eligibility_status = 'eligible'` and the matching `eligibility_policy_revision` in SQL. `manual_review` semantics remain unchanged.
+
+### F03 — Startup interrupted-operation recovery
+`service/request-service.mjs` provides the single-process composition root (`createRequestService`). On `start()`, it acquires an exclusive database lock (`<dbPath>.lock`), opens `RequestStore`, runs `store.recoverInterrupted()` exactly once to transition any interrupted `applying` rows to `uncertain`, and only then binds the public and private HTTP listeners. Recovery is not invoked from the individual HTTP server factories, and uncertain rows are reconciled read-only without replaying mutations.
+
+### F02 — Private administrator trust boundary (host-level enforcement proposal)
+Loopback TCP (`127.0.0.1`) alone does not prevent another unprivileged local process on the host from spoofing `Tailscale-User-Login`. Adding another spoofable HTTP header does not resolve this boundary.
+
+**Proposed minimal host-level arrangement (not yet applied to live host):**
+1. Run the request service under a dedicated unprivileged systemd user (e.g. `whitetree-realms`) with `RuntimeDirectory=whitetree-realms` (`RuntimeDirectoryMode=0700`) and bind `privateServer` exclusively to a Unix domain socket (`/run/whitetree-realms/admin.sock`, mode `0600`) with no private TCP loopback listener. `service/http.mjs` accepts Unix socket transport while retaining `tailscale-user-login`, exact `Origin`, `POST`, and expiring action-bound HMAC checks.
+2. Expose the socket only through Tailscale Serve (`tailscale serve --bg unix:/run/whitetree-realms/admin.sock`, verified supported by `tailscale 1.98.9`; never Funnel). Because `tailscaled` runs as root on Linux systemd hosts, it can connect to the `0600` socket while non-root local processes (including game servers and AMP) are blocked by kernel filesystem permissions.
+3. Rely on Tailscale Serve to terminate tailnet TLS, strip/overwrite any client-supplied `Tailscale-User-*` headers with the verified tailnet peer identity, and restrict access via tailnet ACLs to the owner's identity only.
+
+**Deployment verification procedure (to execute during separate host qualification):**
+1. Confirm `ss -lntp` shows no private TCP listener and `ss -lnx` shows `/run/whitetree-realms/admin.sock`.
+2. Confirm `stat -c '%a %U:%G'` on `/run/whitetree-realms` and `/run/whitetree-realms/admin.sock` shows `700`/`600` owned by `whitetree-realms:whitetree-realms`.
+3. Confirm an unprivileged local process cannot connect (`sudo -u nobody curl --unix-socket /run/whitetree-realms/admin.sock -H 'Tailscale-User-Login: <owner>' http://localhost/` fails with `EACCES`).
+4. Confirm `tailscale serve status` maps only the private tailnet HTTPS origin to `unix:/run/whitetree-realms/admin.sock` with Funnel disabled.
+5. Confirm a tailnet request with a spoofed `Tailscale-User-Login` header is overwritten by `tailscaled` and rejected (`403`) for non-owner peers.
+6. Confirm same-origin `POST` with valid HMAC succeeds while `GET`, cross-origin, `Origin: null`, and expired-token requests return `405`/`403`.
+
+### F04 — Change-size rationale
+- **Why components are coupled:** Frontend policy (`src/request-policy.ts`, `src/request-form.ts`), OTP verification (`service/email-verification.mjs`), SQLite persistence (`service/request-store.mjs`), private review (`service/http.mjs`), and execution/lifecycle orchestration (`service/request-workflow.mjs`, `service/request-service.mjs`) share a single server-derived policy validation boundary and transactional request state machine. Splitting them across incomplete PRs would leave untestable or fail-open intermediate states.
+- **Why no microservice or extra runtime dependencies:** Node 24's built-in `node:sqlite`, `node:http`, `node:crypto`, and `node:test` provide durable ACID state, separate listeners, HMAC/OTP primitives, and automated tests with zero additional runtime dependencies. A separate service or framework would add deployment, IPC, and maintenance overhead disproportionate to a friends-only community directory.
+- **Deliberately deferred responsibilities:** Production entrypoint/config loading, live SMTP transport and secret provisioning, host-level Tailscale Serve + systemd Unix-socket deployment, live AMP membership adapter and offline-mode qualification, MixAuth/game identity binding, and live browser QA.
+- **Proportionate architecture:** The public static directory on GitHub Pages remains completely decoupled from the optional self-hosted request service, with no public AMP exposure and minimal operational surface.

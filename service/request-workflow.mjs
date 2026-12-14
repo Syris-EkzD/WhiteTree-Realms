@@ -1,10 +1,39 @@
 import {createEmailVerification} from './email-verification.mjs';
 
+const DEFAULT_ADAPTER_TIMEOUT_MS = 5000;
+
+function currentEligibilityRevision(eligibility, request) {
+  if (!eligibility || typeof eligibility.isEligible !== 'function') return null;
+  const rev = typeof eligibility.policyRevision === 'function'
+    ? eligibility.policyRevision(request)
+    : eligibility.policyRevision;
+  if (rev === undefined) return 'default';
+  if (typeof rev !== 'string' || !rev.trim()) return null;
+  return rev.trim();
+}
+
+async function runWithTimeout(fn, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(fn),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Adapter check timed out.')), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Dependency-injected orchestration. Production adapters and credentials are supplied
 // only by a separately qualified runtime entrypoint.
 export function createWorkflow({
   store,validate,mail,membership,ownerRecipient,adminOrigin,now=Date.now,
   verificationSecret,eligibility,identity,
+  eligibilityTimeoutMs=DEFAULT_ADAPTER_TIMEOUT_MS,
+  identityTimeoutMs=DEFAULT_ADAPTER_TIMEOUT_MS,
 }) {
   if(!ownerRecipient||typeof mail?.send!=='function'||
      typeof membership?.hasMember!=='function'||typeof membership?.addMember!=='function')
@@ -31,8 +60,43 @@ export function createWorkflow({
     store.recordNotification(id,accepted?'sent':'failed');
   }
 
-  async function apply(id) {
-    const request=store.claim(id);
+  async function evaluateEligibility(id, request, { expectedRevision = null } = {}) {
+    const revBefore = currentEligibilityRevision(eligibility, request);
+    if (!revBefore) {
+      store.recordEligibility(id, 'failed', null);
+      return { ok: false, status: 'eligibility_unavailable' };
+    }
+    if (expectedRevision !== null && revBefore !== expectedRevision) {
+      store.reject(id, { allowPendingEligibility: true });
+      return { ok: false, status: 'policy_changed' };
+    }
+    let eligible;
+    try {
+      eligible = await runWithTimeout(() => eligibility.isEligible(request), eligibilityTimeoutMs);
+    } catch {
+      store.recordEligibility(id, 'failed', revBefore);
+      return { ok: false, status: 'unavailable' };
+    }
+    if (eligible === false) {
+      store.recordEligibility(id, 'ineligible', revBefore);
+      return { ok: false, status: 'ineligible' };
+    }
+    if (eligible !== true) {
+      store.recordEligibility(id, 'failed', revBefore);
+      return { ok: false, status: 'unavailable' };
+    }
+    const revAfter = currentEligibilityRevision(eligibility, request);
+    if (!revAfter || revAfter !== revBefore || (expectedRevision !== null && revAfter !== expectedRevision)) {
+      store.reject(id, { allowPendingEligibility: true });
+      return { ok: false, status: 'policy_changed' };
+    }
+    if (!store.recordEligibility(id, 'eligible', revAfter))
+      return { ok: false, status: 'unavailable' };
+    return { ok: true, revision: revAfter };
+  }
+
+  async function apply(id, { eligibilityPolicyRevision = null } = {}) {
+    const request=store.claim(id, { eligibilityPolicyRevision });
     if(!request)return 'unavailable';
     const target={realmId:request.realmId,edition:request.edition,username:request.username,reason:request.reason};
     let outcome='failed';
@@ -60,51 +124,49 @@ export function createWorkflow({
         ...(row.applicant_email?{email:row.applicant_email}:{}),
       });
     } catch {
-      store.reject(id);
+      store.reject(id, { allowPendingEligibility: true });
       return 'policy_changed';
     }
     if(request.approvalMode!==row.approval_mode||request.eligibilityMode!==row.eligibility_mode||
        request.emailVerification!==(row.email_verification_required?'required':'disabled')) {
-      store.reject(id);
+      store.reject(id, { allowPendingEligibility: true });
       return 'policy_changed';
     }
+    let eligibilityPolicyRevision = null;
     if(request.eligibilityMode==='configured') {
-      if(typeof eligibility?.isEligible!=='function') {
-        const claimed=store.claim(id);
-        if(claimed)store.finish(id,'failed');
-        return 'eligibility_unavailable';
-      }
-      try {
-        if(await eligibility.isEligible(request)!==true) {
-          store.reject(id);
-          return 'ineligible';
-        }
-      } catch {
-        const claimed=store.claim(id);
-        if(claimed)store.finish(id,'failed');
-        return 'unavailable';
-      }
+      const check = await evaluateEligibility(id, request);
+      if(!check.ok) return check.status;
+      eligibilityPolicyRevision = check.revision;
     }
     if(request.approvalMode==='manual') {
       await notifyOwner(id);
       return 'pending_approval';
     }
     if(typeof identity?.isBound!=='function') {
-      const claimed=store.claim(id);
-      if(claimed)store.finish(id,'failed');
+      store.failPending(id);
       return 'automatic_unavailable';
     }
+    let bound;
     try {
-      if(await identity.isBound(request)!==true) {
-        store.reject(id);
-        return 'identity_required';
-      }
+      bound = await runWithTimeout(() => identity.isBound(request), identityTimeoutMs);
     } catch {
-      const claimed=store.claim(id);
-      if(claimed)store.finish(id,'failed');
+      store.failPending(id);
       return 'unavailable';
     }
-    return apply(id);
+    if(bound===false) {
+      store.reject(id, { allowPendingEligibility: true });
+      return 'identity_required';
+    }
+    if(bound!==true) {
+      store.failPending(id);
+      return 'unavailable';
+    }
+    if(request.eligibilityMode==='configured' &&
+       currentEligibilityRevision(eligibility, request) !== eligibilityPolicyRevision) {
+      store.reject(id, { allowPendingEligibility: true });
+      return 'policy_changed';
+    }
+    return apply(id, { eligibilityPolicyRevision });
   }
 
   return {
@@ -112,7 +174,7 @@ export function createWorkflow({
       const request=validate(input);
       if(request.emailVerification==='required'&&!verification)
         return {status:'verification_unavailable'};
-      if(request.eligibilityMode==='configured'&&typeof eligibility?.isEligible!=='function')
+      if(request.eligibilityMode==='configured'&&!currentEligibilityRevision(eligibility, request))
         return {status:'eligibility_unavailable'};
       if(request.approvalMode==='automatic'&&typeof identity?.isBound!=='function')
         return {status:'automatic_unavailable'};
@@ -142,7 +204,22 @@ export function createWorkflow({
     },
     async approve(id) {
       const row=store.get(id);
-      if(!row||row.approval_mode!=='manual')return 'unavailable';
+      if(!row||row.state!=='pending'||row.approval_mode!=='manual')return 'unavailable';
+      if(row.email_verification_required===1&&row.email_verified_at===null)return 'unavailable';
+      if(row.eligibility_mode==='configured') {
+        if(row.eligibility_status!=='eligible'||row.eligibility_checked_at===null||!row.eligibility_policy_revision)
+          return 'unavailable';
+        const request=validate({
+          realmId:row.realm_id,edition:row.edition,username:row.username,reason:row.reason,
+          ...(row.applicant_email?{email:row.applicant_email}:{}),
+        });
+        if(request.approvalMode!==row.approval_mode||request.eligibilityMode!==row.eligibility_mode||
+           request.emailVerification!==(row.email_verification_required?'required':'disabled'))
+          return 'unavailable';
+        const check=await evaluateEligibility(id, request, { expectedRevision: row.eligibility_policy_revision });
+        if(!check.ok)return 'unavailable';
+        return apply(id, { eligibilityPolicyRevision: check.revision });
+      }
       return apply(id);
     },
     reject(id) {
